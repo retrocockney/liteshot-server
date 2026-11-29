@@ -38,6 +38,10 @@ const rooms = new Map();
 const customMapRooms = new Map();
 const seekRooms = new Map();      // code -> room
 const seekSocketRoom = new Map(); // socket.id -> code
+const SEEK_QUICK_SIZE = 5;            // quick match = 5 players
+const SEEK_QUICK_COUNTDOWN_MS = 3000;
+const seekQueues = { bedroom: [], kitchen: [] }; // map -> [{ id, name }]
+const seekQueued = new Map();         // socket.id -> map
 
 // ---------- app setup ----------
 
@@ -1088,11 +1092,76 @@ seekNsp.on("connection", (socket) => {
     if (seekAliveHiders(room) === 0) seekEndRound(seekNsp, room, "seeker");
   });
 
+  socket.on("quick", (data, ack) => {
+    const d = data || {};
+    const map = d.map === "kitchen" ? "kitchen" : "bedroom";
+    if (seekSocketRoom.has(socket.id) || seekQueued.has(socket.id)) {
+      return ack && ack({ ok: false, error: "Already in a match or queue." });
+    }
+    seekQueues[map].push({ id: socket.id, name: seekName(d.name) });
+    seekQueued.set(socket.id, map);
+    ack && ack({ ok: true, count: seekQueues[map].length, need: SEEK_QUICK_SIZE });
+    seekQueueStatus(map);
+    if (seekQueues[map].length >= SEEK_QUICK_SIZE) seekMakeQuickMatch(map);
+  });
+
+  socket.on("quickCancel", () => seekRemoveFromQueue(socket.id));
+
   socket.on("leave", () => seekLeave(socket));
   socket.on("disconnect", () => seekLeave(socket));
 });
 
+function seekQueueStatus(map) {
+  const q = seekQueues[map];
+  for (const entry of q) {
+    const sock = seekNsp.sockets.get(entry.id);
+    if (sock) sock.emit("queue", { map, count: q.length, need: SEEK_QUICK_SIZE });
+  }
+}
+
+function seekRemoveFromQueue(socketId) {
+  const map = seekQueued.get(socketId);
+  if (!map) return;
+  seekQueued.delete(socketId);
+  seekQueues[map] = seekQueues[map].filter(e => e.id !== socketId);
+  seekQueueStatus(map);
+}
+
+function seekMakeQuickMatch(map) {
+  const group = seekQueues[map].splice(0, SEEK_QUICK_SIZE);
+  const code = seekMakeCode();
+  if (!code) { seekQueues[map].unshift(...group); return; }
+
+  const room = {
+    code, host: group[0].id, max: SEEK_QUICK_SIZE, map,
+    players: new Map(), phase: "lobby",
+    blindT: SEEK_BLIND_TIME, timeLeft: SEEK_HUNT_TIME,
+    tickTimer: null, crateTimer: null, claimed: null
+  };
+  seekRooms.set(code, room);
+
+  for (const entry of group) {
+    seekQueued.delete(entry.id);
+    const sock = seekNsp.sockets.get(entry.id);
+    room.players.set(entry.id, { id: entry.id, name: entry.name, role: "hider", found: false, pos: null });
+    seekSocketRoom.set(entry.id, code);
+    if (sock) sock.join(code);
+  }
+
+  seekNsp.to(code).emit("matched", { code, map, countdown: SEEK_QUICK_COUNTDOWN_MS / 1000 });
+  seekNsp.to(code).emit("lobby", seekLobby(room));
+  seekQueueStatus(map);
+
+  setTimeout(() => {
+    const current = seekRooms.get(code);
+    if (current && current.phase === "lobby" && current.players.size >= SEEK_MIN_PLAYERS) {
+      seekStartRound(seekNsp, current);
+    }
+  }, SEEK_QUICK_COUNTDOWN_MS);
+}
+
 function seekLeave(socket) {
+  seekRemoveFromQueue(socket.id);
   const code = seekSocketRoom.get(socket.id);
   seekSocketRoom.delete(socket.id);
   if (!code) return;
@@ -1116,6 +1185,8 @@ function seekLeave(socket) {
     seekEndRound(seekNsp, room, "seeker");
   } else if (room.phase !== "lobby" && ![...room.players.values()].some(p => p.role === "seeker")) {
     seekEndRound(seekNsp, room, "hiders");
+  } else if (room.phase !== "lobby" && seekAliveHiders(room) === 0) {
+    seekEndRound(seekNsp, room, "seeker");
   } else {
     seekNsp.to(code).emit("lobby", seekLobby(room));
   }
