@@ -69,7 +69,7 @@ function num(value, fallback = 0) {
 }
 
 function cleanMode(value) {
-  return value === "1v1" || value === "2v2" ? value : "ffa";
+  return value === "1v1" || value === "2v2" || value === "coop" ? value : "ffa";
 }
 
 function roomKeyFor(mapName, mode) {
@@ -275,7 +275,113 @@ function endMatch(mapName) {
   room.breakTimer = breakTimer;
 }
 
+// ---------- WIPEOUT co-op (server-run waves) ----------
+
+const WIPE_FIRST_BREAK_MS = 4000;
+const WIPE_NEXT_BREAK_MS = 10000;
+const WIPE_OVERRUN_BREAK_MS = 5000;
+const WIPE_SPAWN_GAP_MS = 900;
+
+function wipeStart(mapName, room) {
+  room.wipe = {
+    phase: "break", wave: 0, queue: 0, lastSpawn: 0,
+    nextAt: Date.now() + WIPE_FIRST_BREAK_MS,
+    host: null, spots: [], bots: new Map(), seq: 0,
+    timer: setInterval(() => wipeTick(mapName), 250),
+    stateTimer: setInterval(() => wipeBroadcast(mapName), 500)
+  };
+}
+
+function wipeStop(room) {
+  if (!room.wipe) return;
+  clearInterval(room.wipe.timer);
+  clearInterval(room.wipe.stateTimer);
+  room.wipe = null;
+}
+
+// Host = the client that runs bot AI and reports bot positions.
+function wipeAssignHost(mapName, room) {
+  const w = room.wipe;
+  if (!w) return;
+  if (!w.host || !room.players.has(w.host)) {
+    w.host = room.players.size ? [...room.players.keys()][0] : null;
+  }
+  for (const id of room.players.keys()) {
+    io.to(id).emit("wipeRole", { host: id === w.host });
+  }
+}
+
+function wipeSpawnOne(mapName, room, boss) {
+  const w = room.wipe;
+  const spot = w.spots[Math.floor(Math.random() * w.spots.length)];
+  const shooter = boss ? true : Math.random() < Math.min(0.7, 0.2 + w.wave * 0.08);
+  const hp = boss ? 900 + w.wave * 80 : 100 + w.wave * 10;
+  const id = "b" + (++w.seq);
+  w.bots.set(id, { id, hp, boss, shooter });
+  if (!boss) w.queue--;
+  io.to(mapName).emit("wipeSpawn", {
+    id, x: spot.x, y: spot.y || 0, z: spot.z, shooter, boss, hp, wave: w.wave
+  });
+}
+
+function wipeTick(mapName) {
+  const room = rooms.get(mapName);
+  if (!room || !room.wipe) return;
+  const w = room.wipe;
+  const now = Date.now();
+
+  if (w.phase === "break") {
+    if (now >= w.nextAt && w.spots.length > 0) {
+      w.wave++;
+      w.phase = "fight";
+      w.queue = Math.min(24, 3 + w.wave * 2);
+      w.lastSpawn = 0;
+      const boss = w.wave % 5 === 0;
+      io.to(mapName).emit("wipeWave", { wave: w.wave, boss });
+      if (boss) wipeSpawnOne(mapName, room, true);
+    }
+    return;
+  }
+
+  if (w.queue > 0 && now - w.lastSpawn >= WIPE_SPAWN_GAP_MS) {
+    w.lastSpawn = now;
+    wipeSpawnOne(mapName, room, false);
+  }
+
+  if (w.queue === 0 && w.bots.size === 0) {
+    w.phase = "break";
+    w.nextAt = now + WIPE_NEXT_BREAK_MS;
+    io.to(mapName).emit("wipeCleared", { wave: w.wave });
+  }
+}
+
+function wipeBroadcast(mapName) {
+  const room = rooms.get(mapName);
+  if (!room || !room.wipe) return;
+  const w = room.wipe;
+  io.to(mapName).emit("wipeState", {
+    phase: w.phase,
+    wave: w.wave,
+    queue: w.queue,
+    alive: w.bots.size,
+    nextIn: Math.max(0, w.nextAt - Date.now())
+  });
+}
+
+function wipeOverrun(mapName, room) {
+  const w = room.wipe;
+  if (!w) return;
+  w.bots.clear();
+  w.queue = 0;
+  w.wave = 0;
+  w.phase = "break";
+  w.nextAt = Date.now() + WIPE_OVERRUN_BREAK_MS;
+  io.to(mapName).emit("wipeClear");
+  io.to(mapName).emit("wipeOverrun");
+}
+
 function stopRoomTimers(room) {
+  wipeStop(room);
   if (room.match) {
     clearTimeout(room.match.timer);
     room.match = null;
@@ -304,6 +410,8 @@ function killPlayer(mapName, room, victim, killer, weapon) {
     killerName: killer.name,
     weapon
   });
+
+  if (room.mode === "coop") wipeOverrun(mapName, room);
 
   clearTimeout(victim.respawnTimer);
 
@@ -508,6 +616,7 @@ io.on("connection", (socket) => {
   }
 
   const room = getRoom(mapName, mode);
+  if (mode === "coop" && !room.wipe) wipeStart(mapName, room);
 
   const team =
     mode === "1v1" || mode === "2v2"
@@ -530,6 +639,7 @@ io.on("connection", (socket) => {
     socket.id,
     newPlayer(socket.id, baseMapName, team)
   );
+  if (room.wipe) wipeAssignHost(mapName, room);
 
   function sendCustomMap() {
     if (!isCustom(baseMapName)) return;
@@ -705,7 +815,7 @@ io.on("connection", (socket) => {
     }
 
     // Prevent friendly fire in team modes.
-    if (r.mode !== "ffa" && target.team === me.team) {
+    if (r.mode !== "ffa" && r.mode !== "coop" && target.team === me.team) {
       return;
     }
 
@@ -880,6 +990,37 @@ io.on("connection", (socket) => {
     io.to(mapName).emit("vehicleChanged", { ...v });
   }));
 
+  socket.on("wipeSpots", safe("wipeSpots", (spots) => {
+    const ctx = ctxOf(socket);
+    if (!ctx || !ctx.room.wipe || ctx.room.wipe.host !== socket.id || !Array.isArray(spots)) return;
+    ctx.room.wipe.spots = spots.slice(0, 60)
+      .map(p => ({ x: num(p && p.x), z: num(p && p.z), y: num(p && p.y) }));
+  }));
+
+  socket.on("wipeHp", safe("wipeHp", (data) => {
+    const ctx = ctxOf(socket);
+    if (!ctx || !ctx.room.wipe) return;
+    const d = obj(data);
+    const w = ctx.room.wipe;
+    const bot = w.bots.get(String(d.id));
+    if (!bot) return;
+    const hp = num(d.hp, bot.hp);
+    if (hp >= bot.hp) return;
+    bot.hp = hp;
+    if (bot.hp <= 0) {
+      w.bots.delete(bot.id);
+      io.to(mapName).emit("wipeDown", { id: bot.id });
+    }
+  }));
+
+  socket.on("wipePos", safe("wipePos", (arr) => {
+    const ctx = ctxOf(socket);
+    if (!ctx || !ctx.room.wipe || ctx.room.wipe.host !== socket.id || !Array.isArray(arr)) return;
+    socket.volatile.to(mapName).emit("wipePos", arr.slice(0, 40).map(p => ({
+      id: String(p && p.id), x: num(p && p.x), y: num(p && p.y), z: num(p && p.z), r: num(p && p.r)
+    })));
+  }));
+
   socket.on("disconnect", () => {
     try {
       const r = rooms.get(mapName);
@@ -894,6 +1035,7 @@ io.on("connection", (socket) => {
         releaseVehicleOf(mapName, r, socket.id);
 
         r.players.delete(socket.id);
+        if (r.wipe) wipeAssignHost(mapName, r);
 
         socket.to(mapName).emit("playerDisconnected", socket.id);
 
