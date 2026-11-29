@@ -1,5 +1,9 @@
 "use strict";
 
+// LiteShot + SEEK multiplayer server (one game, one server).
+//   LiteShot: default namespace, rooms per map/mode.
+//   SEEK:     "/seek" namespace, 4-digit private rooms.
+
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -20,10 +24,20 @@ const MAX_HP = 100;
 const RESPAWN_MS = 2500;
 const PICKUP_RESPAWN_MS = 20 * 1000;
 
+// SEEK settings
+const SEEK_BLIND_TIME = 20;
+const SEEK_HUNT_TIME = 300;
+const SEEK_CATCH_RANGE = 6.5;
+const SEEK_MIN_PLAYERS = 2;
+const SEEK_MAX_PLAYERS = 8;
+const SEEK_CRATE_EVERY = 20;
+
 // ---------- state ----------
 
 const rooms = new Map();
 const customMapRooms = new Map();
+const seekRooms = new Map();      // code -> room
+const seekSocketRoom = new Map(); // socket.id -> code
 
 // ---------- app setup ----------
 
@@ -39,7 +53,7 @@ const io = new Server(server, {
   pingInterval: 25000
 });
 
-// ---------- helpers ----------
+// ---------- LiteShot helpers ----------
 
 function obj(value) {
   return value && typeof value === "object" ? value : {};
@@ -178,7 +192,7 @@ function releaseVehicleOf(mapName, room, socketId) {
   }
 }
 
-// ---------- match ----------
+// ---------- LiteShot match ----------
 
 function startMatch(mapName) {
   const room = rooms.get(mapName);
@@ -269,7 +283,7 @@ function stopRoomTimers(room) {
   }
 }
 
-// ---------- combat ----------
+// ---------- LiteShot combat ----------
 
 function killPlayer(mapName, room, victim, killer, weapon) {
   victim.alive = false;
@@ -296,7 +310,7 @@ function killPlayer(mapName, room, victim, killer, weapon) {
   }, RESPAWN_MS);
 }
 
-// ---------- custom maps ----------
+// ---------- LiteShot custom maps ----------
 
 function safeLevel(level) {
   if (
@@ -339,23 +353,133 @@ function safeLevel(level) {
   return bytes <= MAX_CUSTOM_MAP_BYTES ? result : null;
 }
 
+// ---------- SEEK helpers ----------
+
+function seekMakeCode() {
+  for (let i = 0; i < 200; i++) {
+    const c = String(1000 + Math.floor(Math.random() * 9000));
+    if (!seekRooms.has(c)) return c;
+  }
+  return null;
+}
+
+function seekName(v) {
+  return (typeof v === "string" ? v.replace(/[<>]/g, "").trim().slice(0, 12) : "") || "PLAYER";
+}
+
+function seekNum(v, lo, hi, d) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d;
+}
+
+function seekLobby(room) {
+  return {
+    code: room.code,
+    host: room.host,
+    max: room.max,
+    count: room.players.size,
+    players: [...room.players.values()].map(p => ({ id: p.id, name: p.name }))
+  };
+}
+
+function seekResetToLobby(room) {
+  clearInterval(room.tickTimer);
+  clearInterval(room.crateTimer);
+  room.tickTimer = null;
+  room.crateTimer = null;
+  room.phase = "lobby";
+  room.claimed = null;
+  for (const p of room.players.values()) {
+    p.role = "hider";
+    p.found = false;
+  }
+}
+
+function seekEndRound(nsp, room, winner) {
+  if (room.phase === "lobby") return;
+  nsp.to(room.code).emit("roundEnd", { winner });
+  seekResetToLobby(room);
+  nsp.to(room.code).emit("lobby", seekLobby(room));
+}
+
+function seekAliveHiders(room) {
+  return [...room.players.values()].filter(p => p.role === "hider" && !p.found).length;
+}
+
+function seekStartRound(nsp, room) {
+  const ids = [...room.players.keys()];
+  const seekerId = ids[Math.floor(Math.random() * ids.length)];
+
+  for (const p of room.players.values()) {
+    p.role = p.id === seekerId ? "seeker" : "hider";
+    p.found = false;
+  }
+
+  room.phase = "blind";
+  room.blindT = SEEK_BLIND_TIME;
+  room.timeLeft = SEEK_HUNT_TIME;
+  room.claimed = new Set();
+
+  nsp.to(room.code).emit("roundStart", {
+    blindT: room.blindT,
+    timeLeft: room.timeLeft,
+    players: [...room.players.values()].map(p => ({ id: p.id, name: p.name, role: p.role }))
+  });
+
+  clearInterval(room.tickTimer);
+  room.tickTimer = setInterval(() => {
+    if (room.phase === "blind") {
+      room.blindT -= 1;
+      if (room.blindT <= 0) {
+        room.phase = "hunt";
+        nsp.to(room.code).emit("phase", { phase: "hunt" });
+      }
+    } else if (room.phase === "hunt") {
+      room.timeLeft -= 1;
+      if (room.timeLeft <= 0) {
+        seekEndRound(nsp, room, "hiders");
+        return;
+      }
+    }
+
+    if (room.phase !== "lobby") {
+      nsp.to(room.code).emit("tick", { phase: room.phase, blindT: room.blindT, timeLeft: room.timeLeft });
+    }
+  }, 1000);
+
+  clearInterval(room.crateTimer);
+  room.crateTimer = setInterval(() => {
+    if (room.phase !== "hunt") return;
+    const hostSock = nsp.sockets.get(room.host);
+    if (hostSock) hostSock.emit("dropCrate");
+  }, SEEK_CRATE_EVERY * 1000);
+}
+
+function seekStopRoom(room) {
+  clearInterval(room.tickTimer);
+  clearInterval(room.crateTimer);
+  room.tickTimer = null;
+  room.crateTimer = null;
+}
+
 // ---------- HTTP ----------
 
 app.get("/", (req, res) => {
-  res.status(200).send("LiteShot multiplayer server is running.");
+  res.status(200).send("LiteShot + SEEK multiplayer server is running.");
 });
 
 app.get("/health", (req, res) => {
   res.json({
     status: "ok",
-    game: "LiteShot",
+    games: ["LiteShot", "SEEK"],
     players: io.engine.clientsCount,
     rooms: rooms.size,
+    seekRooms: seekRooms.size,
     hostedCustomMaps: customMapRooms.size
   });
 });
 
-// ---------- sockets ----------
+// ---------- LiteShot sockets (default namespace) ----------
 
 io.on("connection", (socket) => {
   const baseMapName = cleanMap(socket.handshake.query?.map);
@@ -817,10 +941,190 @@ io.on("connection", (socket) => {
   });
 });
 
+// ---------- SEEK sockets ("/seek" namespace) ----------
+
+const seekNsp = io.of("/seek");
+
+seekNsp.on("connection", (socket) => {
+  socket.on("create", (data, ack) => {
+    const d = data || {};
+    const code = seekMakeCode();
+
+    if (!code) return ack && ack({ ok: false, error: "No rooms free, try again." });
+
+    const room = {
+      code,
+      host: socket.id,
+      max: seekNum(d.maxPlayers, 2, SEEK_MAX_PLAYERS, 5),
+      players: new Map(),
+      phase: "lobby",
+      blindT: SEEK_BLIND_TIME,
+      timeLeft: SEEK_HUNT_TIME,
+      tickTimer: null,
+      crateTimer: null,
+      claimed: null
+    };
+
+    seekRooms.set(code, room);
+    room.players.set(socket.id, { id: socket.id, name: seekName(d.name), role: "hider", found: false, pos: null });
+    seekSocketRoom.set(socket.id, code);
+    socket.join(code);
+
+    ack && ack({ ok: true, code, isHost: true, count: 1, max: room.max });
+    seekNsp.to(code).emit("lobby", seekLobby(room));
+  });
+
+  socket.on("join", (data, ack) => {
+    const d = data || {};
+    const code = String(d.code || "").replace(/\D/g, "").slice(0, 4);
+    const room = seekRooms.get(code);
+
+    if (!room) return ack && ack({ ok: false, error: "No room with that code." });
+    if (room.phase !== "lobby") return ack && ack({ ok: false, error: "That match is already running." });
+    if (room.players.size >= room.max) return ack && ack({ ok: false, error: "Room is full." });
+
+    room.players.set(socket.id, { id: socket.id, name: seekName(d.name), role: "hider", found: false, pos: null });
+    seekSocketRoom.set(socket.id, code);
+    socket.join(code);
+
+    ack && ack({ ok: true, code, isHost: room.host === socket.id, count: room.players.size, max: room.max });
+    seekNsp.to(code).emit("lobby", seekLobby(room));
+  });
+
+  socket.on("start", (data, ack) => {
+    const room = seekRooms.get(seekSocketRoom.get(socket.id));
+
+    if (!room || room.host !== socket.id) return ack && ack({ ok: false, error: "Only the host can start." });
+    if (room.phase !== "lobby") return ack && ack({ ok: false, error: "Already running." });
+    if (room.players.size < SEEK_MIN_PLAYERS) return ack && ack({ ok: false, error: "Need at least 2 players." });
+
+    seekStartRound(seekNsp, room);
+    ack && ack({ ok: true });
+  });
+
+  // Positions are relayed to the room and not stored.
+  socket.on("state", (s) => {
+    const code = seekSocketRoom.get(socket.id);
+    if (!code || !s) return;
+
+    const room = seekRooms.get(code);
+    const me = room && room.players.get(socket.id);
+    const x = seekNum(s.x, -1e4, 1e4, 0);
+    const z = seekNum(s.z, -1e4, 1e4, 0);
+    if (me) me.pos = { x, z };
+
+    socket.volatile.to(code).emit("state", {
+      id: socket.id,
+      x, z,
+      h: seekNum(s.h, -10, 10, 0),
+      jy: seekNum(s.jy, -5, 20, 0),
+      eye: seekNum(s.eye, 0, 3, 0.25),
+      stance: ["stand", "crouch", "prone"].includes(s.stance) ? s.stance : "stand",
+      moving: !!s.moving
+    });
+  });
+
+  // Host picks a drop spot; the server relays it to everyone.
+  socket.on("crateSpawn", (c) => {
+    const code = seekSocketRoom.get(socket.id);
+    const room = seekRooms.get(code);
+
+    if (!room || room.host !== socket.id || room.phase !== "hunt" || !c) return;
+
+    seekNsp.to(code).emit("crate", {
+      id: String(c.id).slice(0, 24),
+      x: seekNum(c.x, -1e4, 1e4, 0),
+      z: seekNum(c.z, -1e4, 1e4, 0)
+    });
+  });
+
+  // First claim wins.
+  socket.on("claimCrate", (d) => {
+    const code = seekSocketRoom.get(socket.id);
+    const room = seekRooms.get(code);
+
+    if (!room || room.phase !== "hunt" || !d || !room.claimed) return;
+
+    const id = String(d.id).slice(0, 24);
+    if (room.claimed.has(id)) return;
+
+    room.claimed.add(id);
+    seekNsp.to(code).emit("crateTaken", { id, by: socket.id });
+  });
+
+  // Flashbang detonation point; everyone applies the blast locally.
+  socket.on("flashAt", (f) => {
+    const code = seekSocketRoom.get(socket.id);
+    if (!code || !f) return;
+
+    seekNsp.to(code).emit("flashAt", {
+      x: seekNum(f.x, -1e4, 1e4, 0),
+      z: seekNum(f.z, -1e4, 1e4, 0),
+      by: socket.id
+    });
+  });
+
+  // Grapple hit: the server checks seeker, target, and rough range.
+  socket.on("catch", (d) => {
+    const code = seekSocketRoom.get(socket.id);
+    const room = seekRooms.get(code);
+
+    if (!room || room.phase !== "hunt" || !d) return;
+
+    const seeker = room.players.get(socket.id);
+    const target = room.players.get(String(d.targetId));
+
+    if (!seeker || seeker.role !== "seeker") return;
+    if (!target || target.role !== "hider" || target.found) return;
+
+    if (seeker.pos && target.pos) {
+      const dist = Math.hypot(seeker.pos.x - target.pos.x, seeker.pos.z - target.pos.z);
+      if (dist > SEEK_CATCH_RANGE) return;
+    }
+
+    target.found = true;
+    seekNsp.to(code).emit("caught", { id: target.id });
+
+    if (seekAliveHiders(room) === 0) seekEndRound(seekNsp, room, "seeker");
+  });
+
+  socket.on("leave", () => seekLeave(socket));
+  socket.on("disconnect", () => seekLeave(socket));
+});
+
+function seekLeave(socket) {
+  const code = seekSocketRoom.get(socket.id);
+  seekSocketRoom.delete(socket.id);
+  if (!code) return;
+
+  const room = seekRooms.get(code);
+  socket.leave(code);
+  if (!room) return;
+
+  room.players.delete(socket.id);
+  seekNsp.to(code).emit("playerLeft", { id: socket.id });
+
+  if (room.players.size === 0) {
+    seekStopRoom(room);
+    seekRooms.delete(code);
+    return;
+  }
+
+  if (room.host === socket.id) room.host = [...room.players.keys()][0];
+
+  if (room.phase !== "lobby" && room.players.size < SEEK_MIN_PLAYERS) {
+    seekEndRound(seekNsp, room, "seeker");
+  } else if (room.phase !== "lobby" && ![...room.players.values()].some(p => p.role === "seeker")) {
+    seekEndRound(seekNsp, room, "hiders");
+  } else {
+    seekNsp.to(code).emit("lobby", seekLobby(room));
+  }
+}
+
 // ---------- startup and shutdown ----------
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`LiteShot server listening on port ${PORT}`);
+  console.log(`LiteShot + SEEK server listening on port ${PORT}`);
 });
 
 function shutdown(signal) {
@@ -828,6 +1132,10 @@ function shutdown(signal) {
 
   for (const room of rooms.values()) {
     stopRoomTimers(room);
+  }
+
+  for (const room of seekRooms.values()) {
+    seekStopRoom(room);
   }
 
   io.close(() => {
