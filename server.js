@@ -1,8 +1,8 @@
 "use strict";
 
-// LiteShot + SEEK multiplayer server (one game, one server).
-//   LiteShot: default namespace, rooms per map/mode.
-//   SEEK:     "/seek" namespace, 4-digit private rooms.
+// GUNSHOT + SEEK multiplayer server (one game, one server).
+//   GUNSHOT: default namespace, separate rooms per map and game mode.
+//   SEEK:    "/seek" namespace, 4-digit private rooms.
 
 const express = require("express");
 const http = require("http");
@@ -220,7 +220,10 @@ function startMatch(mapName) {
   };
 
   io.to(mapName).emit("matchStart", {
-    msRemaining: MATCH_MS
+    msRemaining: MATCH_MS,
+    mode: room.mode,
+    players: room.players.size,
+    capacity: room.capacity
   });
 }
 
@@ -577,18 +580,33 @@ function seekStopRoom(room) {
 // ---------- HTTP ----------
 
 app.get("/", (req, res) => {
-  res.status(200).send("LiteShot + SEEK multiplayer server is running.");
+  res.status(200).send("GUNSHOT + SEEK multiplayer server is running.");
 });
 
 app.get("/health", (req, res) => {
   res.json({
     status: "ok",
-    games: ["LiteShot", "SEEK"],
+    games: ["GUNSHOT", "SEEK"],
+    onlineModes: ["ffa", "1v1", "2v2", "coop"],
     players: io.engine.clientsCount,
     rooms: rooms.size,
     seekRooms: seekRooms.size,
     hostedCustomMaps: customMapRooms.size
   });
+});
+
+// Live GUNSHOT room state, including which online modes are currently active.
+app.get("/status", (req, res) => {
+  const activeRooms = [...rooms.entries()].map(([key, room]) => ({
+    room: key,
+    map: key.split("::")[0],
+    mode: room.mode,
+    players: room.players.size,
+    capacity: room.capacity,
+    state: room.match ? "ongoing" : (room.mode === "ffa" || room.players.size >= room.capacity ? "ready" : "waiting"),
+    msRemaining: room.match ? Math.max(0, room.match.endsAt - Date.now()) : 0
+  }));
+  res.json({ status: "ok", activeRooms });
 });
 
 // ---------- LiteShot sockets (default namespace) ----------
@@ -760,7 +778,10 @@ io.on("connection", (socket) => {
 
       if (r.match) {
         socket.emit("matchStart", {
-          msRemaining: Math.max(0, r.match.endsAt - Date.now())
+          msRemaining: Math.max(0, r.match.endsAt - Date.now()),
+          mode: r.mode,
+          players: r.players.size,
+          capacity: r.capacity
         });
       } else {
         if (r.mode === "ffa" || r.players.size >= r.capacity) {
