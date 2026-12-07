@@ -17,12 +17,43 @@ const MAX_CUSTOM_MAP_OBJECTS = 3000;
 const MAX_CUSTOM_MAP_BYTES = 750000;
 const MAX_PLAYERS_PER_ROOM = 64;
 const MAX_PICKUP_SPOTS = 300;
+const MAX_GUNSHOT_ROOMS = 200;
 
 const MATCH_MS = 5 * 60 * 1000;
 const MATCH_BREAK_MS = 10 * 1000;
 const MAX_HP = 100;
 const RESPAWN_MS = 2500;
 const PICKUP_RESPAWN_MS = 20 * 1000;
+
+// Hit validation. Damage caps match the client's weapon table (client file, GUNSHOTV20).
+// Headshots multiply damage by 2.5 on the client, so the cap includes that.
+const HEADSHOT_MULT = 2.5;
+// Fire-rate limits (ms between shots) from the client's weapon table.
+// PELLETS = how many hits one shot may land. Multi-target weapons get 64 so an area blast isn't rejected.
+const WEAPON_FIRE_MS = {
+  Rifle: 120, Pistol: 300, Shotgun: 500, Sniper: 900, Chaingun: 70,
+  Revolver: 650, SMG: 90, TANK: 1000, Grenade: 1000, Melee: 500
+};
+const WEAPON_PELLETS = { Shotgun: 5, TANK: 64, Grenade: 64, Melee: 64 };
+const WEAPON_MAX_DAMAGE = {
+  Rifle: 18,
+  Pistol: 25,
+  Shotgun: 14,
+  Sniper: 85,
+  Chaingun: 12,
+  Revolver: 60,
+  SMG: 5,
+  TANK: 80,
+  Grenade: 80,
+  Melee: 40
+};
+
+// Movement clamp. These are generous first-pass limits (units per second).
+// Tune them by logging real movement from a normal play session.
+const MAX_FOOT_SPEED = 150;
+const MAX_VEHICLE_SPEED = 400;
+const MAX_VERTICAL_SPEED = 200;
+const MOVE_VIOLATIONS_BEFORE_RESYNC = 5;
 
 // SEEK settings
 const SEEK_BLIND_TIME = 20;
@@ -31,6 +62,7 @@ const SEEK_CATCH_RANGE = 6.5;
 const SEEK_MIN_PLAYERS = 2;
 const SEEK_MAX_PLAYERS = 8;
 const SEEK_CRATE_EVERY = 20;
+const MAX_SEEK_ROOMS = 300;
 
 // ---------- state ----------
 
@@ -56,6 +88,22 @@ const io = new Server(server, {
   pingTimeout: 30000,
   pingInterval: 25000
 });
+
+// ---------- rate limiting ----------
+
+// Token bucket per socket and per action. `rate` tokens are added per second, up to `burst`.
+// Returns false when the action should be dropped.
+function takeTokens(socket, key, rate, burst, cost = 1) {
+  const now = Date.now();
+  if (!socket.data.buckets) socket.data.buckets = {};
+  const b = socket.data.buckets[key] || { t: now, n: burst };
+  b.n = Math.min(burst, b.n + ((now - b.t) / 1000) * rate);
+  b.t = now;
+  socket.data.buckets[key] = b;
+  if (b.n < cost) return false;
+  b.n -= cost;
+  return true;
+}
 
 // ---------- LiteShot helpers ----------
 
@@ -133,6 +181,11 @@ function newPlayer(id, mapName, team = 0) {
     y: 0,
     z: 0,
     yaw: 0,
+    movedAt: 0,
+    stance: "stand",
+    aiming: false,
+    airborne: false,
+    moveViolations: 0,
     hp: MAX_HP,
     kills: 0,
     deaths: 0,
@@ -161,7 +214,10 @@ function publicPlayer(p) {
     hp: p.hp,
     kills: p.kills,
     deaths: p.deaths,
-    alive: p.alive
+    alive: p.alive,
+    stance: p.stance,
+    aiming: p.aiming,
+    airborne: p.airborne
   };
 }
 
@@ -279,6 +335,8 @@ function endMatch(mapName) {
 }
 
 // ---------- WIPEOUT co-op (server-run waves) ----------
+// Not wired into the current client (no wipe* listeners in GUNSHOTV20.html).
+// Kept for later; it only runs for mode "coop".
 
 const WIPE_FIRST_BREAK_MS = 4000;
 const WIPE_NEXT_BREAK_MS = 10000;
@@ -421,6 +479,8 @@ function killPlayer(mapName, room, victim, killer, weapon) {
   victim.respawnTimer = setTimeout(() => {
     victim.alive = true;
     victim.hp = MAX_HP;
+    victim.movedAt = 0;          // allow the client's new spawn position without a jump check
+    victim.moveViolations = 0;
     victim.respawnTimer = null;
   }, RESPAWN_MS);
 }
@@ -471,6 +531,7 @@ function safeLevel(level) {
 // ---------- SEEK helpers ----------
 
 function seekMakeCode() {
+  if (seekRooms.size >= MAX_SEEK_ROOMS) return null;
   for (let i = 0; i < 200; i++) {
     const c = String(1000 + Math.floor(Math.random() * 9000));
     if (!seekRooms.has(c)) return c;
@@ -587,7 +648,7 @@ app.get("/health", (req, res) => {
   res.json({
     status: "ok",
     games: ["GUNSHOT", "SEEK"],
-    onlineModes: ["ffa", "1v1", "2v2", "coop"],
+    onlineModes: ["ffa", "1v1", "2v2"],
     players: io.engine.clientsCount,
     rooms: rooms.size,
     seekRooms: seekRooms.size,
@@ -629,6 +690,12 @@ io.on("connection", (socket) => {
       mode
     });
 
+    socket.disconnect(true);
+    return;
+  }
+
+  if (!existing && rooms.size >= MAX_GUNSHOT_ROOMS) {
+    socket.emit("serverFull", { map: baseMapName, mode });
     socket.disconnect(true);
     return;
   }
@@ -679,6 +746,7 @@ io.on("connection", (socket) => {
   sendCustomMap();
 
   socket.on("requestCustomMap", safe("requestCustomMap", (data) => {
+    if (!takeTokens(socket, "customReq", 0.5, 2)) return;
     const roomId = obj(data).roomId || baseMapName;
 
     if (roomId !== baseMapName || !isCustom(roomId)) return;
@@ -687,6 +755,7 @@ io.on("connection", (socket) => {
   }));
 
   socket.on("hostCustomMap", safe("hostCustomMap", (data) => {
+    if (!takeTokens(socket, "customHost", 0.2, 1)) return;
     const d = obj(data);
 
     if (!isCustom(baseMapName) || d.roomId !== baseMapName) return;
@@ -728,6 +797,7 @@ io.on("connection", (socket) => {
   }));
 
   socket.on("setIdentity", safe("setIdentity", (data) => {
+    if (!takeTokens(socket, "identity", 1, 5)) return;
     const ctx = ctxOf(socket);
 
     if (!ctx) return;
@@ -803,21 +873,51 @@ io.on("connection", (socket) => {
     const ctx = ctxOf(socket);
 
     if (!ctx) return;
+    if (!takeTokens(socket, "move", 40, 80)) return;
 
     const d = obj(data);
     const { me } = ctx;
 
-    me.x = num(d.x);
-    me.y = num(d.y);
-    me.z = num(d.z);
+    const x = num(d.x);
+    const y = num(d.y);
+    const z = num(d.z);
+    const now = Date.now();
+
+    // Movement clamp: reject jumps faster than a player could travel.
+    // After several rejections in a row, accept the new position (covers respawns and lag spikes).
+    if (me.movedAt) {
+      const dt = Math.min(2, (now - me.movedAt) / 1000) + 0.25;
+      const maxFlat = (me.vehicleId ? MAX_VEHICLE_SPEED : MAX_FOOT_SPEED) * dt;
+      const maxVert = MAX_VERTICAL_SPEED * dt;
+      const tooFast =
+        Math.hypot(x - me.x, z - me.z) > maxFlat ||
+        Math.abs(y - me.y) > maxVert;
+
+      if (tooFast && me.moveViolations < MOVE_VIOLATIONS_BEFORE_RESYNC) {
+        me.moveViolations += 1;
+        return;
+      }
+      me.moveViolations = tooFast ? me.moveViolations : 0;
+    }
+
+    me.x = x;
+    me.y = y;
+    me.z = z;
     me.yaw = num(d.yaw);
+    me.movedAt = now;
+    me.stance = ["stand", "crouch", "prone"].includes(d.stance) ? d.stance : "stand";
+    me.aiming = !!d.aiming;
+    me.airborne = !!d.airborne;
 
     socket.to(mapName).emit("playerMoved", {
       id: me.id,
       x: me.x,
       y: me.y,
       z: me.z,
-      yaw: me.yaw
+      yaw: me.yaw,
+      stance: me.stance,
+      aiming: me.aiming,
+      airborne: me.airborne
     });
   }));
 
@@ -825,6 +925,7 @@ io.on("connection", (socket) => {
     const ctx = ctxOf(socket);
 
     if (!ctx) return;
+    if (!takeTokens(socket, "hit", 25, 40)) return;
 
     const d = obj(data);
     const { room: r, me } = ctx;
@@ -840,11 +941,27 @@ io.on("connection", (socket) => {
       return;
     }
 
-    const damage = Math.max(0, Math.min(MAX_HP, num(d.damage)));
-
-    if (damage <= 0) return;
-
+    // Weapon must be a known name, and damage must fit that weapon (headshots included).
     const weapon = String(d.weapon || "Unknown").slice(0, 20);
+    const cap = WEAPON_MAX_DAMAGE[weapon];
+
+    if (cap === undefined) return;
+
+    const damage = Math.max(0, num(d.damage));
+
+    if (damage <= 0 || damage > Math.ceil(cap * HEADSHOT_MULT)) return;
+
+    // Fire-rate check: a new shot must wait out the weapon's cooldown; hits per shot are capped by pellets.
+    const now = Date.now();
+    const fireMs = WEAPON_FIRE_MS[weapon];
+    const pellets = WEAPON_PELLETS[weapon] || 1;
+    let shot = me.shot;
+    if (!shot || shot.weapon !== weapon || now - shot.at >= fireMs * 0.8) {
+      shot = { weapon, at: now, hits: 0 };
+      me.shot = shot;
+    }
+    if (shot.hits >= pellets) return;
+    shot.hits += 1;
 
     target.hp = Math.max(0, target.hp - damage);
 
@@ -863,6 +980,7 @@ io.on("connection", (socket) => {
 
   socket.on("restartMatch", safe("restartMatch", () => {
     if (!ctxOf(socket)) return;
+    if (!takeTokens(socket, "restart", 0.2, 1)) return;
 
     startMatch(mapName);
   }));
@@ -871,6 +989,7 @@ io.on("connection", (socket) => {
     const ctx = ctxOf(socket);
 
     if (!ctx) return;
+    if (!takeTokens(socket, "chat", 0.7, 3)) return;
 
     const raw =
       typeof data === "string"
@@ -909,6 +1028,7 @@ io.on("connection", (socket) => {
     const ctx = ctxOf(socket);
 
     if (!ctx || !ctx.room.pickups) return;
+    if (!takeTokens(socket, "pickup", 5, 10)) return;
 
     const d = obj(data);
 
@@ -952,6 +1072,7 @@ io.on("connection", (socket) => {
     const ctx = ctxOf(socket);
 
     if (!ctx) return;
+    if (!takeTokens(socket, "mount", 2, 5)) return;
 
     const { room: r, me } = ctx;
 
@@ -994,6 +1115,7 @@ io.on("connection", (socket) => {
     const ctx = ctxOf(socket);
 
     if (!ctx) return;
+    if (!takeTokens(socket, "mount", 2, 5)) return;
 
     const { room: r } = ctx;
     const d = obj(data);
@@ -1011,6 +1133,7 @@ io.on("connection", (socket) => {
     io.to(mapName).emit("vehicleChanged", { ...v });
   }));
 
+  // Co-op wave events (not used by the current client; see the WIPEOUT note above).
   socket.on("wipeSpots", safe("wipeSpots", (spots) => {
     const ctx = ctxOf(socket);
     if (!ctx || !ctx.room.wipe || ctx.room.wipe.host !== socket.id || !Array.isArray(spots)) return;
@@ -1114,6 +1237,7 @@ const seekNsp = io.of("/seek");
 
 seekNsp.on("connection", (socket) => {
   socket.on("create", (data, ack) => {
+    if (!takeTokens(socket, "seekRoom", 0.2, 2)) return ack && ack({ ok: false, error: "Slow down." });
     const d = data || {};
     const code = seekMakeCode();
 
@@ -1142,6 +1266,7 @@ seekNsp.on("connection", (socket) => {
   });
 
   socket.on("join", (data, ack) => {
+    if (!takeTokens(socket, "seekJoin", 0.5, 3)) return ack && ack({ ok: false, error: "Slow down." });
     const d = data || {};
     const code = String(d.code || "").replace(/\D/g, "").slice(0, 4);
     const room = seekRooms.get(code);
@@ -1169,8 +1294,9 @@ seekNsp.on("connection", (socket) => {
     ack && ack({ ok: true });
   });
 
-  // Positions are relayed to the room and not stored.
+  // Positions are relayed to the room and not stored beyond the last reported point.
   socket.on("state", (s) => {
+    if (!takeTokens(socket, "seekState", 25, 50)) return;
     const code = seekSocketRoom.get(socket.id);
     if (!code || !s) return;
 
@@ -1193,6 +1319,7 @@ seekNsp.on("connection", (socket) => {
 
   // Host picks a drop spot; the server relays it to everyone.
   socket.on("crateSpawn", (c) => {
+    if (!takeTokens(socket, "seekCrate", 0.5, 2)) return;
     const code = seekSocketRoom.get(socket.id);
     const room = seekRooms.get(code);
 
@@ -1207,6 +1334,7 @@ seekNsp.on("connection", (socket) => {
 
   // First claim wins.
   socket.on("claimCrate", (d) => {
+    if (!takeTokens(socket, "seekClaim", 5, 10)) return;
     const code = seekSocketRoom.get(socket.id);
     const room = seekRooms.get(code);
 
@@ -1221,6 +1349,7 @@ seekNsp.on("connection", (socket) => {
 
   // Flashbang detonation point; everyone applies the blast locally.
   socket.on("flashAt", (f) => {
+    if (!takeTokens(socket, "seekFlash", 2, 4)) return;
     const code = seekSocketRoom.get(socket.id);
     if (!code || !f) return;
 
@@ -1232,7 +1361,9 @@ seekNsp.on("connection", (socket) => {
   });
 
   // Grapple hit: the server checks seeker, target, and rough range.
+  // Range uses the last positions each client reported, so it stops casual cheating, not determined cheating.
   socket.on("catch", (d) => {
+    if (!takeTokens(socket, "seekCatch", 5, 8)) return;
     const code = seekSocketRoom.get(socket.id);
     const room = seekRooms.get(code);
 
@@ -1256,6 +1387,7 @@ seekNsp.on("connection", (socket) => {
   });
 
   socket.on("quick", (data, ack) => {
+    if (!takeTokens(socket, "seekQuick", 0.5, 2)) return ack && ack({ ok: false, error: "Slow down." });
     const d = data || {};
     const map = d.map === "kitchen" ? "kitchen" : "bedroom";
     if (seekSocketRoom.has(socket.id) || seekQueued.has(socket.id)) {
@@ -1386,6 +1518,8 @@ process.on("unhandledRejection", (err) => {
   console.error("Unhandled rejection:", err);
 });
 
+// A crash leaves state inconsistent, so exit and let the host restart the process.
 process.on("uncaughtException", (err) => {
-  console.error("Uncaught exception:", err);
+  console.error("Uncaught exception, exiting:", err);
+  process.exit(1);
 });
