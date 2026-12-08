@@ -11,7 +11,7 @@ const { Server } = require("socket.io");
 // ---------- config ----------
 
 const PORT = Number(process.env.PORT) || 3000;
-const MAP_IDS = ["og", "mini", "scrap"];
+const MAP_IDS = ["og", "mini", "scrap", "dino", "forest"];
 const CUSTOM_ID_RE = /^custom-[a-f0-9]{8}$/;
 const MAX_CUSTOM_MAP_OBJECTS = 3000;
 const MAX_CUSTOM_MAP_BYTES = 750000;
