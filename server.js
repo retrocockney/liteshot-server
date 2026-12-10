@@ -377,7 +377,7 @@ function wipeSpawnOne(mapName, room, boss) {
   const w = room.wipe;
   const spot = w.spots[Math.floor(Math.random() * w.spots.length)];
   const shooter = boss ? true : Math.random() < Math.min(0.7, 0.2 + w.wave * 0.08);
-  const hp = boss ? 900 + w.wave * 80 : 100 + w.wave * 10;
+  const hp = boss ? (w.wave >= 20 ? 4000 : 3000 + w.wave * 80) : 100 + w.wave * 10;
   const id = "b" + (++w.seq);
   w.bots.set(id, { id, hp, boss, shooter });
   if (!boss) w.queue--;
@@ -390,13 +390,22 @@ function wipeTick(mapName) {
   const room = rooms.get(mapName);
   if (!room || !room.wipe) return;
   const w = room.wipe;
+  if (w.done) return;
   const now = Date.now();
 
   if (w.phase === "break") {
     if (now >= w.nextAt && w.spots.length > 0) {
       w.wave++;
       w.phase = "fight";
-      w.queue = Math.min(24, 3 + w.wave * 2);
+      w.queue = Math.max(1, Math.round(Math.min(24, 3 + w.wave * 2) * waveScaleFor(mapName)));
+      for (const p of room.players.values()) {
+        if (p.waitingWave) {
+          p.waitingWave = false;
+          p.alive = true;
+          p.hp = MAX_HP;
+          io.to(p.id).emit("wipeRespawn");
+        }
+      }
       w.lastSpawn = 0;
       const boss = w.wave % 5 === 0;
       io.to(mapName).emit("wipeWave", { wave: w.wave, boss });
@@ -410,6 +419,11 @@ function wipeTick(mapName) {
     wipeSpawnOne(mapName, room, false);
   }
 
+  if (w.queue === 0 && w.bots.size === 0 && w.wave >= 20) {
+    w.done = true;
+    io.to(mapName).emit("wipeVictory");
+    return;
+  }
   if (w.queue === 0 && w.bots.size === 0) {
     w.phase = "break";
     w.nextAt = now + WIPE_NEXT_BREAK_MS;
@@ -457,6 +471,21 @@ function stopRoomTimers(room) {
 
 // ---------- LiteShot combat ----------
 
+// Co-op wave size and bosses depend on the map.
+function waveScaleFor(mapName) {
+  const base = mapName.split("::")[0];
+  return base === "og" ? 1.5 : base === "mini" ? 0.6 : 1;
+}
+
+function wipeDefeat(mapName, room) {
+  const w = room.wipe;
+  if (!w) return;
+  w.done = true;
+  w.bots.clear();
+  w.queue = 0;
+  io.to(mapName).emit("wipeDefeat");
+}
+
 function killPlayer(mapName, room, victim, killer, weapon) {
   victim.alive = false;
   victim.hp = 0;
@@ -473,7 +502,12 @@ function killPlayer(mapName, room, victim, killer, weapon) {
     weapon
   });
 
-  if (room.mode === "coop") wipeOverrun(mapName, room);
+  if (room.mode === "coop") {
+    // Co-op: no timed respawn. You come back at the start of the next wave.
+    victim.waitingWave = true;
+    if ([...room.players.values()].every(p => !p.alive)) wipeDefeat(mapName, room);
+    return;
+  }
 
   clearTimeout(victim.respawnTimer);
 
