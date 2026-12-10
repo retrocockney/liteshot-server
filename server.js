@@ -25,7 +25,7 @@ const MAX_HP = 100;
 const RESPAWN_MS = 2500;
 const PICKUP_RESPAWN_MS = 20 * 1000;
 
-// Hit validation. Damage caps are aligned with the current GUNSHOT client weapon table.
+// Hit validation. Damage caps match the client's weapon table (client file, GUNSHOTV20).
 // Headshots multiply damage by 2.5 on the client, so the cap includes that.
 const HEADSHOT_MULT = 2.5;
 // Fire-rate limits (ms between shots) from the client's weapon table.
@@ -322,11 +322,6 @@ function endMatch(mapName) {
     p.deaths = 0;
     p.hp = MAX_HP;
     p.alive = true;
-    p.waitingWave = false;
-    io.to(mapName).emit("playerRespawn", {
-      id: p.id,
-      hp: MAX_HP
-    });
   }
 
   const breakTimer = setTimeout(() => {
@@ -397,7 +392,8 @@ function wipeTick(mapName) {
   const w = room.wipe;
   if (w.done) return;
   const now = Date.now();
-    if (w.phase === "break") {
+
+  if (w.phase === "break") {
     if (now >= w.nextAt && w.spots.length > 0) {
       w.wave++;
       w.phase = "fight";
@@ -498,10 +494,6 @@ function killPlayer(mapName, room, victim, killer, weapon) {
 
   releaseVehicleOf(mapName, room, victim.id);
 
-  io.to(mapName).emit("playerHealth", {
-    id: victim.id,
-    hp: 0
-  });
   io.to(mapName).emit("playerDown", {
     victimId: victim.id,
     killerId: killer.id,
@@ -525,10 +517,6 @@ function killPlayer(mapName, room, victim, killer, weapon) {
     victim.movedAt = 0;          // allow the client's new spawn position without a jump check
     victim.moveViolations = 0;
     victim.respawnTimer = null;
-    io.to(mapName).emit("playerRespawn", {
-      id: victim.id,
-      hp: MAX_HP
-    });
   }, RESPAWN_MS);
 }
 
@@ -694,7 +682,6 @@ app.get("/", (req, res) => {
 app.get("/health", (req, res) => {
   res.json({
     status: "ok",
-    serverVersion: "gunshot-seek-2",
     games: ["GUNSHOT", "SEEK"],
     onlineModes: ["ffa", "1v1", "2v2"],
     players: io.engine.clientsCount,
@@ -717,6 +704,7 @@ app.get("/status", (req, res) => {
   }));
   res.json({ status: "ok", activeRooms });
 });
+
 // ---------- LiteShot sockets (default namespace) ----------
 
 io.on("connection", (socket) => {
@@ -1021,16 +1009,10 @@ io.on("connection", (socket) => {
 
     target.hp = Math.max(0, target.hp - damage);
 
-    // The victim applies the hit locally; everyone else needs the authoritative
-    // health value so remote health bars stay in sync.
     io.to(target.id).emit("playerHit", {
       damage,
       attackerId: me.id,
       weapon
-    });
-    io.to(mapName).emit("playerHealth", {
-      id: target.id,
-      hp: target.hp
     });
 
     if (target.hp <= 0) {
@@ -1195,7 +1177,8 @@ io.on("connection", (socket) => {
 
   // Co-op wave events (not used by the current client; see the WIPEOUT note above).
   socket.on("wipeSpots", safe("wipeSpots", (spots) => {
-        if (!ctx || !ctx.room.wipe || ctx.room.wipe.host !== socket.id || !Array.isArray(spots)) return;
+    const ctx = ctxOf(socket);
+    if (!ctx || !ctx.room.wipe || ctx.room.wipe.host !== socket.id || !Array.isArray(spots)) return;
     ctx.room.wipe.spots = spots.slice(0, 60)
       .map(p => ({ x: num(p && p.x), z: num(p && p.z), y: num(p && p.y) }));
   }));
