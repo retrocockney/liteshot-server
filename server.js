@@ -25,11 +25,9 @@ const MAX_HP = 100;
 const RESPAWN_MS = 2500;
 const PICKUP_RESPAWN_MS = 20 * 1000;
 
-// Hit validation. Damage caps match the client's weapon table (client file, GUNSHOTV20).
+// Hit validation. Damage caps match the client's weapon table.
 // Headshots multiply damage by 2.5 on the client, so the cap includes that.
 const HEADSHOT_MULT = 2.5;
-// Fire-rate limits (ms between shots) from the client's weapon table.
-// PELLETS = how many hits one shot may land. Multi-target weapons get 64 so an area blast isn't rejected.
 const WEAPON_FIRE_MS = {
   Rifle: 120, Pistol: 300, Shotgun: 500, Sniper: 900, Chaingun: 70,
   Revolver: 650, SMG: 90, TANK: 1000, Grenade: 1000, Melee: 500
@@ -49,8 +47,7 @@ const WEAPON_MAX_DAMAGE = {
   Bot: 60
 };
 
-// Movement clamp. These are generous first-pass limits (units per second).
-// Tune them by logging real movement from a normal play session.
+// Movement clamp (units per second). Tune from real play logs.
 const MAX_FOOT_SPEED = 150;
 const MAX_VEHICLE_SPEED = 400;
 const MAX_VERTICAL_SPEED = 200;
@@ -64,6 +61,8 @@ const SEEK_MIN_PLAYERS = 2;
 const SEEK_MAX_PLAYERS = 8;
 const SEEK_CRATE_EVERY = 20;
 const MAX_SEEK_ROOMS = 300;
+const SEEK_QUICK_SIZE = 5;
+const SEEK_QUICK_COUNTDOWN_MS = 3000;
 
 // ---------- state ----------
 
@@ -71,10 +70,8 @@ const rooms = new Map();
 const customMapRooms = new Map();
 const seekRooms = new Map();      // code -> room
 const seekSocketRoom = new Map(); // socket.id -> code
-const SEEK_QUICK_SIZE = 5;            // quick match = 5 players
-const SEEK_QUICK_COUNTDOWN_MS = 3000;
 const seekQueues = { bedroom: [], kitchen: [] }; // map -> [{ id, name }]
-const seekQueued = new Map();         // socket.id -> map
+const seekQueued = new Map();     // socket.id -> map
 
 // ---------- app setup ----------
 
@@ -93,7 +90,6 @@ const io = new Server(server, {
 // ---------- rate limiting ----------
 
 // Token bucket per socket and per action. `rate` tokens are added per second, up to `burst`.
-// Returns false when the action should be dropped.
 function takeTokens(socket, key, rate, burst, cost = 1) {
   const now = Date.now();
   if (!socket.data.buckets) socket.data.buckets = {};
@@ -147,6 +143,25 @@ function cleanColor(value) {
   return Number.isFinite(color) ? color >>> 0 : 0x00ffcc;
 }
 
+// Custom maps: accept only plain objects within the size limits.
+function safeLevel(value) {
+  if (!value || typeof value !== "object") return null;
+  let json;
+  try {
+    json = JSON.stringify(value);
+  } catch (err) {
+    return null;
+  }
+  if (json.length > MAX_CUSTOM_MAP_BYTES) return null;
+  const count = Array.isArray(value.objects) ? value.objects.length : 0;
+  if (count > MAX_CUSTOM_MAP_OBJECTS) return null;
+  return value;
+}
+
+function pickupKey(kind, id) {
+  return `${kind}::${id}`;
+}
+
 function getRoom(mapName, mode = "ffa") {
   let room = rooms.get(mapName);
 
@@ -158,7 +173,10 @@ function getRoom(mapName, mode = "ffa") {
       vehicles: new Map(),
       pickups: null,
       takenPickups: new Map(),
-      match: null
+      match: null,
+      matchTimer: null,
+      breakTimer: null,
+      wipe: null
     };
 
     rooms.set(mapName, room);
@@ -193,7 +211,8 @@ function newPlayer(id, mapName, team = 0) {
     alive: true,
     announced: false,
     respawnTimer: null,
-    vehicleId: null
+    vehicleId: null,
+    shot: null
   };
 }
 
@@ -222,14 +241,6 @@ function publicPlayer(p) {
   };
 }
 
-function ctxOf(socket) {
-  const mapName = socket.data.mapName;
-  const room = rooms.get(mapName);
-  const me = room && room.players.get(socket.id);
-
-  return room && me ? { mapName, room, me } : null;
-}
-
 function safe(name, fn) {
   return (...args) => {
     try {
@@ -239,6 +250,157 @@ function safe(name, fn) {
     }
   };
 }
+
+// ---------- LiteShot match and kill logic ----------
+
+function stopRoomTimers(room) {
+  clearTimeout(room.matchTimer);
+  clearTimeout(room.breakTimer);
+  room.matchTimer = null;
+  room.breakTimer = null;
+  room.match = null;
+  for (const p of room.players.values()) {
+    clearTimeout(p.respawnTimer);
+    p.respawnTimer = null;
+  }
+}
+
+function startMatch(mapName) {
+  const room = rooms.get(mapName);
+  if (!room || room.players.size === 0) return;
+
+  stopRoomTimers(room);
+
+  for (const p of room.players.values()) {
+    p.kills = 0;
+    p.deaths = 0;
+    p.hp = MAX_HP;
+    p.alive = true;
+  }
+
+  room.match = { endsAt: Date.now() + MATCH_MS };
+  io.to(mapName).emit("matchStart", {
+    msRemaining: MATCH_MS,
+    mode: room.mode,
+    players: room.players.size,
+    capacity: room.capacity
+  });
+
+  room.matchTimer = setTimeout(() => endMatch(mapName), MATCH_MS);
+}
+
+function endMatch(mapName) {
+  const room = rooms.get(mapName);
+  if (!room || !room.match) return;
+
+  room.match = null;
+  clearTimeout(room.matchTimer);
+  room.matchTimer = null;
+
+  const scores = [...room.players.values()]
+    .map(p => ({ id: p.id, name: p.name, kills: p.kills, deaths: p.deaths }))
+    .sort((a, b) => (b.kills - a.kills) || (a.deaths - b.deaths));
+
+  io.to(mapName).emit("matchEnd", { scores });
+
+  room.breakTimer = setTimeout(() => {
+    if (rooms.get(mapName) !== room) return;
+    const canStart = room.mode === "ffa" || room.players.size >= room.capacity;
+    if (canStart) {
+      startMatch(mapName);
+    } else {
+      io.to(mapName).emit("matchWaiting", {
+        mode: room.mode,
+        needed: room.capacity,
+        players: room.players.size
+      });
+    }
+  }, MATCH_BREAK_MS);
+}
+
+// Called once per lethal hit. Records the kill and death, tells every client,
+// and schedules the respawn. The server is the only source of kill and death counts.
+function killPlayer(mapName, room, victim, killer, weapon) {
+  victim.hp = 0;
+  victim.alive = false;
+  victim.deaths += 1;
+  if (killer && killer.id !== victim.id) killer.kills += 1;
+
+  io.to(mapName).emit("playerDown", {
+    victimId: victim.id,
+    victimName: victim.name,
+    killerId: killer ? killer.id : null,
+    killerName: killer ? killer.name : "",
+    weapon
+  });
+
+  clearTimeout(victim.respawnTimer);
+  victim.respawnTimer = setTimeout(() => {
+    victim.respawnTimer = null;
+    if (rooms.get(mapName) !== room || !room.players.has(victim.id)) return;
+    victim.hp = MAX_HP;
+    victim.alive = true;
+    io.to(mapName).emit("playerRespawn", { id: victim.id, hp: MAX_HP });
+  }, RESPAWN_MS);
+}
+
+function releaseVehicleOf(mapName, room, socketId) {
+  for (const v of room.vehicles.values()) {
+    if (v.riderId === socketId) {
+      v.riderId = null;
+      const p = room.players.get(socketId);
+      if (p) p.vehicleId = null;
+      io.to(mapName).emit("vehicleChanged", { ...v });
+    }
+  }
+}
+
+// Co-op wave state. The host runs the waves and the server relays them.
+function wipeStart(mapName, room) {
+  room.wipe = { host: null, spots: [], bots: new Map() };
+}
+
+function wipeAssignHost(mapName, room) {
+  if (!room.wipe) return;
+  const ids = [...room.players.keys()];
+  room.wipe.host = ids.length ? ids[0] : null;
+  for (const id of ids) {
+    io.to(id).emit("wipeRole", { host: id === room.wipe.host });
+  }
+}
+
+// ---------- SEEK helpers ----------
+
+function seekNum(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function seekName(value) {
+  if (typeof value !== "string") return "Hider";
+  return value.replace(/[<>]/g, "").trim().slice(0, 16) || "Hider";
+}
+
+function seekMakeCode() {
+  if (seekRooms.size >= MAX_SEEK_ROOMS) return null;
+  for (let i = 0; i < 100; i++) {
+    const code = String(Math.floor(1000 + Math.random() * 9000));
+    if (!seekRooms.has(code)) return code;
+  }
+  return null;
+}
+
+function seekLobby(room) {
+  return {
+    code: room.code,
+    host: room.host,
+    count: room.players.size,
+    max: room.max,
+    players: [...room.players.values()].map(p => ({ id: p.id, name: p.name }))
+  };
+}
+
 function seekAliveHiders(room) {
   return [...room.players.values()].filter(p => p.role === "hider" && !p.found).length;
 }
@@ -290,6 +452,18 @@ function seekStartRound(nsp, room) {
     const hostSock = nsp.sockets.get(room.host);
     if (hostSock) hostSock.emit("dropCrate");
   }, SEEK_CRATE_EVERY * 1000);
+}
+
+function seekEndRound(nsp, room, winner) {
+  seekStopRoom(room);
+  room.phase = "lobby";
+  room.claimed = null;
+  for (const p of room.players.values()) {
+    p.found = false;
+    p.role = "hider";
+  }
+  nsp.to(room.code).emit("roundEnd", { winner });
+  nsp.to(room.code).emit("lobby", seekLobby(room));
 }
 
 function seekStopRoom(room) {
@@ -346,11 +520,7 @@ io.on("connection", (socket) => {
     MAX_PLAYERS_PER_ROOM;
 
   if (existing && existing.players.size >= capacity) {
-    socket.emit("serverFull", {
-      map: baseMapName,
-      mode
-    });
-
+    socket.emit("serverFull", { map: baseMapName, mode });
     socket.disconnect(true);
     return;
   }
@@ -381,10 +551,7 @@ io.on("connection", (socket) => {
 
   socket.join(mapName);
 
-  room.players.set(
-    socket.id,
-    newPlayer(socket.id, baseMapName, team)
-  );
+  room.players.set(socket.id, newPlayer(socket.id, baseMapName, team));
   if (room.wipe) wipeAssignHost(mapName, room);
 
   function sendCustomMap() {
@@ -393,25 +560,24 @@ io.on("connection", (socket) => {
     const published = customMapRooms.get(baseMapName);
 
     if (published) {
-      socket.emit("customMapData", {
-        roomId: baseMapName,
-        level: published.level
-      });
+      socket.emit("customMapData", { roomId: baseMapName, level: published.level });
     } else {
-      socket.emit("customMapMissing", {
-        roomId: baseMapName
-      });
+      socket.emit("customMapMissing", { roomId: baseMapName });
     }
   }
 
   sendCustomMap();
 
+  function ctxOf() {
+    const r = rooms.get(mapName);
+    const me = r && r.players.get(socket.id);
+    return r && me ? { room: r, me } : null;
+  }
+
   socket.on("requestCustomMap", safe("requestCustomMap", (data) => {
     if (!takeTokens(socket, "customReq", 0.5, 2)) return;
     const roomId = obj(data).roomId || baseMapName;
-
     if (roomId !== baseMapName || !isCustom(roomId)) return;
-
     sendCustomMap();
   }));
 
@@ -424,20 +590,14 @@ io.on("connection", (socket) => {
     const level = safeLevel(d.level);
 
     if (!level) {
-      socket.emit("customMapHostError", {
-        reason: "Invalid map or map exceeds the size limit."
-      });
-
+      socket.emit("customMapHostError", { reason: "Invalid map or map exceeds the size limit." });
       return;
     }
 
     const current = customMapRooms.get(baseMapName);
 
     if (current && current.hostSocketId !== socket.id) {
-      socket.emit("customMapHostError", {
-        reason: "Another player is hosting this map."
-      });
-
+      socket.emit("customMapHostError", { reason: "Another player is hosting this map." });
       return;
     }
 
@@ -447,20 +607,13 @@ io.on("connection", (socket) => {
       publishedAt: Date.now()
     });
 
-    socket.emit("customMapHostAck", {
-      roomId: baseMapName
-    });
-
-    socket.to(mapName).emit("customMapData", {
-      roomId: baseMapName,
-      level
-    });
+    socket.emit("customMapHostAck", { roomId: baseMapName });
+    socket.to(mapName).emit("customMapData", { roomId: baseMapName, level });
   }));
 
   socket.on("setIdentity", safe("setIdentity", (data) => {
     if (!takeTokens(socket, "identity", 1, 5)) return;
-    const ctx = ctxOf(socket);
-
+    const ctx = ctxOf();
     if (!ctx) return;
 
     const { room: r, me } = ctx;
@@ -481,27 +634,18 @@ io.on("connection", (socket) => {
       me.announced = true;
 
       const others = {};
-
       for (const [id, p] of r.players) {
-        if (id !== socket.id) {
-          others[id] = publicPlayer(p);
-        }
+        if (id !== socket.id) others[id] = publicPlayer(p);
       }
 
       socket.emit("currentPlayers", others);
-
       socket.to(mapName).emit("newPlayer", publicPlayer(me));
-
       socket.emit("vehicleStates", [...r.vehicles.values()]);
 
       if (r.pickups) {
         socket.emit("pickupState", r.pickups);
-
         for (const t of r.takenPickups.values()) {
-          socket.emit("pickupTaken", {
-            kind: t.kind,
-            id: t.id
-          });
+          socket.emit("pickupTaken", { kind: t.kind, id: t.id });
         }
       } else {
         socket.emit("requestPickupSpots");
@@ -514,16 +658,14 @@ io.on("connection", (socket) => {
           players: r.players.size,
           capacity: r.capacity
         });
+      } else if (r.mode === "ffa" || r.players.size >= r.capacity) {
+        startMatch(mapName);
       } else {
-        if (r.mode === "ffa" || r.players.size >= r.capacity) {
-          startMatch(mapName);
-        } else {
-          io.to(mapName).emit("matchWaiting", {
-            mode: r.mode,
-            needed: r.capacity,
-            players: r.players.size
-          });
-        }
+        io.to(mapName).emit("matchWaiting", {
+          mode: r.mode,
+          needed: r.capacity,
+          players: r.players.size
+        });
       }
     } else {
       io.to(mapName).emit("playerIdentity", publicPlayer(me));
@@ -531,8 +673,7 @@ io.on("connection", (socket) => {
   }));
 
   socket.on("playerMovement", safe("playerMovement", (data) => {
-    const ctx = ctxOf(socket);
-
+    const ctx = ctxOf();
     if (!ctx) return;
     if (!takeTokens(socket, "move", 40, 80)) return;
 
@@ -544,8 +685,8 @@ io.on("connection", (socket) => {
     const z = num(d.z);
     const now = Date.now();
 
-    // Movement clamp: reject jumps faster than a player could travel.
-    // After several rejections in a row, accept the new position (covers respawns and lag spikes).
+    // Reject jumps faster than a player could travel. After several rejections
+    // in a row, accept the new position (covers respawns and lag spikes).
     if (me.movedAt) {
       const dt = Math.min(2, (now - me.movedAt) / 1000) + 0.25;
       const maxFlat = (me.vehicleId ? MAX_VEHICLE_SPEED : MAX_FOOT_SPEED) * dt;
@@ -559,7 +700,7 @@ io.on("connection", (socket) => {
           me.moveViolations += 1;
           return;
         }
-        me.moveViolations = 0; // resync: accept the new position and start counting again
+        me.moveViolations = 0;
       } else {
         me.moveViolations = 0;
       }
@@ -587,8 +728,7 @@ io.on("connection", (socket) => {
   }));
 
   socket.on("hitPlayer", safe("hitPlayer", (data) => {
-    const ctx = ctxOf(socket);
-
+    const ctx = ctxOf();
     if (!ctx) return;
     if (!takeTokens(socket, "hit", 25, 40)) return;
 
@@ -599,68 +739,56 @@ io.on("connection", (socket) => {
 
     // Co-op: the wave host's bots may damage any player, the host included.
     const isBotHit = String(d.weapon) === "Bot" && r.mode === "coop" && !!r.wipe && r.wipe.host === socket.id;
-    if (!target || (target.id === me.id && !isBotHit) || !target.alive || !me.alive) {
-      return;
-    }
+    if (!target || (target.id === me.id && !isBotHit) || !target.alive || !me.alive) return;
     if (isBotHit && !takeTokens(socket, "botHit", 30, 60)) return;
 
-    // Prevent friendly fire in team modes.
-    if (r.mode !== "ffa" && r.mode !== "coop" && target.team === me.team) {
-      return;
-    }
+    // Team modes: no friendly fire.
+    if (r.mode !== "ffa" && r.mode !== "coop" && target.team === me.team) return;
 
     // Weapon must be a known name, and damage must fit that weapon (headshots included).
     const weapon = String(d.weapon || "Unknown").slice(0, 20);
     const cap = WEAPON_MAX_DAMAGE[weapon];
-
     if (cap === undefined) return;
 
     const damage = Math.max(0, num(d.damage));
-
     if (damage <= 0 || damage > Math.ceil(cap * HEADSHOT_MULT)) return;
-        // Fire-rate check: a new shot must wait out the weapon's cooldown; hits per shot are capped by pellets.
+
+    // Fire-rate check: a new shot must wait out the weapon's cooldown.
+    // Hits per shot are capped by pellets.
     if (!isBotHit) {
-    const now = Date.now();
-    const fireMs = WEAPON_FIRE_MS[weapon];
-    const pellets = WEAPON_PELLETS[weapon] || 1;
-    let shot = me.shot;
-    if (!shot || shot.weapon !== weapon || now - shot.at >= fireMs * 0.8) {
-      shot = { weapon, at: now, hits: 0 };
-      me.shot = shot;
-    }
-    if (shot.hits >= pellets) return;
-    shot.hits += 1;
+      const now = Date.now();
+      const fireMs = WEAPON_FIRE_MS[weapon] || 0;
+      const pellets = WEAPON_PELLETS[weapon] || 1;
+      let shot = me.shot;
+      if (!shot || shot.weapon !== weapon || now - shot.at >= fireMs * 0.8) {
+        shot = { weapon, at: now, hits: 0 };
+        me.shot = shot;
+      }
+      if (shot.hits >= pellets) return;
+      shot.hits += 1;
     }
 
     target.hp = Math.max(0, target.hp - damage);
 
-    // Broadcast the target's current health to every player in this room.
-    io.to(mapName).emit("playerHealth", {
-      id: target.id,
-      hp: target.hp
-    });
-
-    io.to(target.id).emit("playerHit", {
-      damage,
-      attackerId: me.id,
-      weapon
-    });
+    io.to(mapName).emit("playerHealth", { id: target.id, hp: target.hp });
+    io.to(target.id).emit("playerHit", { damage, attackerId: me.id, weapon });
 
     if (target.hp <= 0) {
       killPlayer(mapName, r, target, me, weapon);
     }
   }));
 
-  socket.on("restartMatch", safe("restartMatch", () => {
-    if (!ctxOf(socket)) return;
-    if (!takeTokens(socket, "restart", 0.2, 1)) return;
+  // The client reports its own death, but the server works out deaths from hits.
+  // This event is ignored on purpose so clients cannot inflate their KD.
 
+  socket.on("restartMatch", safe("restartMatch", () => {
+    if (!ctxOf()) return;
+    if (!takeTokens(socket, "restart", 0.2, 1)) return;
     startMatch(mapName);
   }));
 
   socket.on("chat", safe("chat", (data) => {
-    const ctx = ctxOf(socket);
-
+    const ctx = ctxOf();
     if (!ctx) return;
     if (!takeTokens(socket, "chat", 0.7, 3)) return;
 
@@ -672,7 +800,6 @@ io.on("connection", (socket) => {
     if (typeof raw !== "string") return;
 
     const text = raw.replace(/[<>]/g, "").trim().slice(0, 140);
-
     if (!text) return;
 
     io.to(mapName).emit("chat", {
@@ -684,8 +811,7 @@ io.on("connection", (socket) => {
   }));
 
   socket.on("pickupSpots", safe("pickupSpots", (spots) => {
-    const ctx = ctxOf(socket);
-
+    const ctx = ctxOf();
     if (!ctx || ctx.room.pickups || !Array.isArray(spots)) return;
 
     ctx.room.pickups = spots
@@ -693,86 +819,56 @@ io.on("connection", (socket) => {
       .slice(0, MAX_PICKUP_SPOTS);
 
     ctx.room.takenPickups.clear();
-
     io.to(mapName).emit("pickupState", ctx.room.pickups);
   }));
 
   socket.on("pickupTaken", safe("pickupTaken", (data) => {
-    const ctx = ctxOf(socket);
-
+    const ctx = ctxOf();
     if (!ctx || !ctx.room.pickups) return;
     if (!takeTokens(socket, "pickup", 5, 10)) return;
 
     const d = obj(data);
-
     if (d.kind == null || d.id == null) return;
 
     const exists = ctx.room.pickups.some(
       (p) => p.kind === d.kind && String(p.id) === String(d.id)
     );
-
     if (!exists) return;
 
     const key = pickupKey(d.kind, d.id);
-
     if (ctx.room.takenPickups.has(key)) return;
 
     const r = ctx.room;
 
-    r.takenPickups.set(key, {
-      kind: d.kind,
-      id: d.id
-    });
-
-    socket.to(mapName).emit("pickupTaken", {
-      kind: d.kind,
-      id: d.id
-    });
+    r.takenPickups.set(key, { kind: d.kind, id: d.id });
+    socket.to(mapName).emit("pickupTaken", { kind: d.kind, id: d.id });
 
     setTimeout(() => {
       if (rooms.get(mapName) !== r) return;
-
       r.takenPickups.delete(key);
-
-      io.to(mapName).emit("pickupRespawn", {
-        kind: d.kind,
-        id: d.id
-      });
+      io.to(mapName).emit("pickupRespawn", { kind: d.kind, id: d.id });
     }, PICKUP_RESPAWN_MS);
   }));
 
   socket.on("mountVehicle", safe("mountVehicle", (data) => {
-    const ctx = ctxOf(socket);
-
+    const ctx = ctxOf();
     if (!ctx) return;
     if (!takeTokens(socket, "mount", 2, 5)) return;
 
     const { room: r, me } = ctx;
-
     const rawId = obj(data).id;
-
     if (rawId == null) return;
 
     const key = String(rawId);
-
     let v = r.vehicles.get(key);
 
     if (!v) {
-      v = {
-        id: rawId,
-        riderId: null,
-        x: 0,
-        z: 0
-      };
-
+      v = { id: rawId, riderId: null, x: 0, z: 0 };
       r.vehicles.set(key, v);
     }
 
     if (v.riderId && v.riderId !== socket.id) {
-      socket.emit("mountDenied", {
-        id: rawId
-      });
-
+      socket.emit("mountDenied", { id: rawId });
       return;
     }
 
@@ -785,8 +881,7 @@ io.on("connection", (socket) => {
   }));
 
   socket.on("dismountVehicle", safe("dismountVehicle", (data) => {
-    const ctx = ctxOf(socket);
-
+    const ctx = ctxOf();
     if (!ctx) return;
     if (!takeTokens(socket, "mount", 2, 5)) return;
 
@@ -794,7 +889,6 @@ io.on("connection", (socket) => {
     const d = obj(data);
 
     const v = r.vehicles.get(String(d.id));
-
     if (!v || v.riderId !== socket.id) return;
 
     v.riderId = null;
@@ -802,20 +896,19 @@ io.on("connection", (socket) => {
     v.z = num(d.z, v.z);
 
     ctx.me.vehicleId = null;
-
     io.to(mapName).emit("vehicleChanged", { ...v });
   }));
 
-  // Co-op wave events (not used by the current client; see the WIPEOUT note above).
+  // Co-op wave events.
   socket.on("wipeSpots", safe("wipeSpots", (spots) => {
-    const ctx = ctxOf(socket);
+    const ctx = ctxOf();
     if (!ctx || !ctx.room.wipe || ctx.room.wipe.host !== socket.id || !Array.isArray(spots)) return;
     ctx.room.wipe.spots = spots.slice(0, 60)
       .map(p => ({ x: num(p && p.x), z: num(p && p.z), y: num(p && p.y) }));
   }));
 
   socket.on("wipeHp", safe("wipeHp", (data) => {
-    const ctx = ctxOf(socket);
+    const ctx = ctxOf();
     if (!takeTokens(socket, "wipeHp", 20, 40)) return;
     if (!ctx || !ctx.room.wipe) return;
     const d = obj(data);
@@ -832,7 +925,7 @@ io.on("connection", (socket) => {
   }));
 
   socket.on("wipePos", safe("wipePos", (arr) => {
-    const ctx = ctxOf(socket);
+    const ctx = ctxOf();
     if (!takeTokens(socket, "wipePos", 12, 24)) return;
     if (!ctx || !ctx.room.wipe || ctx.room.wipe.host !== socket.id || !Array.isArray(arr)) return;
     socket.volatile.to(mapName).emit("wipePos", arr.slice(0, 40).map(p => ({
@@ -846,10 +939,7 @@ io.on("connection", (socket) => {
 
       if (r) {
         const me = r.players.get(socket.id);
-
-        if (me) {
-          clearTimeout(me.respawnTimer);
-        }
+        if (me) clearTimeout(me.respawnTimer);
 
         releaseVehicleOf(mapName, r, socket.id);
 
@@ -860,7 +950,6 @@ io.on("connection", (socket) => {
 
         if (r.mode !== "ffa" && r.match && r.players.size < r.capacity) {
           stopRoomTimers(r);
-
           io.to(mapName).emit("matchWaiting", {
             mode: r.mode,
             needed: r.capacity,
@@ -886,20 +975,11 @@ io.on("connection", (socket) => {
 
         if (published && published.hostSocketId === socket.id) {
           customMapRooms.delete(baseMapName);
-
-          socket.to(mapName).emit("customMapMissing", {
-            roomId: baseMapName
-          });
+          socket.to(mapName).emit("customMapMissing", { roomId: baseMapName });
         }
       }
 
-      console.log(
-        "Player disconnected:",
-        socket.id,
-        "from",
-        baseMapName,
-        mode
-      );
+      console.log("Player disconnected:", socket.id, "from", baseMapName, mode);
     } catch (err) {
       console.error("Disconnect cleanup failed:", err);
     }
@@ -915,9 +995,9 @@ seekNsp.on("connection", (socket) => {
     if (!takeTokens(socket, "seekRoom", 0.2, 2)) return ack && ack({ ok: false, error: "Slow down." });
     const d = data || {};
     const code = seekMakeCode();
-
     if (!code) return ack && ack({ ok: false, error: "No rooms free, try again." });
-        const room = {
+
+    const room = {
       code,
       host: socket.id,
       max: seekNum(d.maxPlayers, 2, SEEK_MAX_PLAYERS, 5),
@@ -1035,7 +1115,6 @@ seekNsp.on("connection", (socket) => {
   });
 
   // Grapple hit: the server checks seeker, target, and rough range.
-  // Range uses the last positions each client reported, so it stops casual cheating, not determined cheating.
   socket.on("catch", (d) => {
     if (!takeTokens(socket, "seekCatch", 5, 8)) return;
     const code = seekSocketRoom.get(socket.id);
@@ -1164,19 +1243,14 @@ function seekLeave(socket) {
 // ---------- startup and shutdown ----------
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`LiteShot + SEEK server listening on port ${PORT}`);
+  console.log(`GUNSHOT + SEEK server listening on port ${PORT}`);
 });
 
 function shutdown(signal) {
   console.log(`${signal} received, shutting down`);
 
-  for (const room of rooms.values()) {
-    stopRoomTimers(room);
-  }
-
-  for (const room of seekRooms.values()) {
-    seekStopRoom(room);
-  }
+  for (const room of rooms.values()) stopRoomTimers(room);
+  for (const room of seekRooms.values()) seekStopRoom(room);
 
   io.close(() => {
     server.close(() => process.exit(0));
