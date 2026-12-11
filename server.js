@@ -4,6 +4,8 @@
 //   GUNSHOT: default namespace, separate rooms per map and game mode.
 //   SEEK:    "/seek" namespace, 4-digit private rooms.
 
+const fs = require("fs");
+const path = require("path");
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -72,6 +74,58 @@ const seekRooms = new Map();      // code -> room
 const seekSocketRoom = new Map(); // socket.id -> code
 const seekQueues = { bedroom: [], kitchen: [] }; // map -> [{ id, name }]
 const seekQueued = new Map();     // socket.id -> map
+
+// ---------- profiles (career stats and saved looks, keyed by a per-browser id) ----------
+
+const PROFILE_FILE = process.env.PROFILE_FILE || path.join(__dirname, "profiles.json");
+const profiles = new Map();
+let profileSaveTimer = null;
+
+try {
+  const raw = JSON.parse(fs.readFileSync(PROFILE_FILE, "utf8"));
+  for (const [id, p] of Object.entries(raw)) profiles.set(id, p);
+} catch (err) {
+  // No file yet, or unreadable: start empty.
+}
+
+function saveProfilesSoon() {
+  if (profileSaveTimer) return;
+  profileSaveTimer = setTimeout(() => {
+    profileSaveTimer = null;
+    const out = Object.fromEntries(profiles);
+    fs.writeFile(PROFILE_FILE, JSON.stringify(out), (err) => {
+      if (err) console.error("Profile save failed:", err);
+    });
+  }, 2000);
+}
+
+function validProfileId(value) {
+  return typeof value === "string" && /^[a-zA-Z0-9_-]{6,40}$/.test(value) ? value : null;
+}
+
+function getProfile(id) {
+  let p = profiles.get(id);
+  if (!p) {
+    p = { kills: 0, deaths: 0, matches: 0, name: "Player", appearance: null, updatedAt: Date.now() };
+    profiles.set(id, p);
+  }
+  return p;
+}
+
+function profileStatsFor(p) {
+  const kd = p.deaths ? +(p.kills / p.deaths).toFixed(2) : p.kills;
+  return { kills: p.kills, deaths: p.deaths, matches: p.matches, kd, name: p.name, appearance: p.appearance };
+}
+
+// Look settings saved from the client. Only known keys, and short strings only.
+function cleanAppearance(d) {
+  const out = {};
+  for (const k of ["visor", "helmet", "armor", "emblem"]) {
+    out[k] = typeof d[k] === "string" ? d[k].slice(0, 40) : null;
+  }
+  out.color = cleanColor(d.color);
+  return out;
+}
 
 // ---------- app setup ----------
 
@@ -212,7 +266,8 @@ function newPlayer(id, mapName, team = 0) {
     announced: false,
     respawnTimer: null,
     vehicleId: null,
-    shot: null
+    shot: null,
+    profileId: null
   };
 }
 
@@ -276,7 +331,13 @@ function startMatch(mapName) {
     p.deaths = 0;
     p.hp = MAX_HP;
     p.alive = true;
+    if (p.profileId) {
+      const prof = getProfile(p.profileId);
+      prof.matches += 1;
+      prof.updatedAt = Date.now();
+    }
   }
+  saveProfilesSoon();
 
   room.match = { endsAt: Date.now() + MATCH_MS };
   io.to(mapName).emit("matchStart", {
@@ -325,6 +386,21 @@ function killPlayer(mapName, room, victim, killer, weapon) {
   victim.alive = false;
   victim.deaths += 1;
   if (killer && killer.id !== victim.id) killer.kills += 1;
+
+  // Career stats: only server-validated kills and deaths count.
+  const vProf = victim.profileId && profiles.get(victim.profileId);
+  if (vProf) {
+    vProf.deaths += 1;
+    vProf.updatedAt = Date.now();
+    io.to(victim.id).emit("profileStats", profileStatsFor(vProf));
+  }
+  const kProf = killer && killer.id !== victim.id && killer.profileId && profiles.get(killer.profileId);
+  if (kProf) {
+    kProf.kills += 1;
+    kProf.updatedAt = Date.now();
+    io.to(killer.id).emit("profileStats", profileStatsFor(kProf));
+  }
+  if (vProf || kProf) saveProfilesSoon();
 
   io.to(mapName).emit("playerDown", {
     victimId: victim.id,
@@ -629,6 +705,17 @@ io.on("connection", (socket) => {
     });
 
     socket.data.playerName = me.name;
+
+    const pid = validProfileId(d.profileId);
+    if (pid) {
+      me.profileId = pid;
+      const prof = getProfile(pid);
+      prof.name = me.name;
+      prof.appearance = cleanAppearance(d);
+      prof.updatedAt = Date.now();
+      saveProfilesSoon();
+      socket.emit("profileStats", profileStatsFor(prof));
+    }
 
     if (!me.announced) {
       me.announced = true;
@@ -1248,6 +1335,12 @@ server.listen(PORT, "0.0.0.0", () => {
 
 function shutdown(signal) {
   console.log(`${signal} received, shutting down`);
+
+  try {
+    fs.writeFileSync(PROFILE_FILE, JSON.stringify(Object.fromEntries(profiles)));
+  } catch (err) {
+    console.error("Profile save on shutdown failed:", err);
+  }
 
   for (const room of rooms.values()) stopRoomTimers(room);
   for (const room of seekRooms.values()) seekStopRoom(room);
