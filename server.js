@@ -1,4 +1,5 @@
 "use strict";
+// GUNSHOT V71 server: adds persistent profiles, career KD and front-menu profile panel.
 
 // GUNSHOT + SEEK multiplayer server (one game, one server).
 //   GUNSHOT: default namespace, separate rooms per map and game mode.
