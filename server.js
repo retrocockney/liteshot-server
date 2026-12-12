@@ -1,6 +1,6 @@
 "use strict";
 
-// GUNSHOT V71 server: Postgres (Neon) storage for accounts, profiles and sessions.
+// GUNSHOT V72 server: Postgres (Neon) storage for accounts, profiles and sessions.
 //   GUNSHOT: default namespace, separate rooms per map and game mode.
 //   SEEK:    "/seek" namespace, 4-digit private rooms.
 // Requires the DATABASE_URL environment variable (set in Render's Environment settings).
@@ -668,7 +668,7 @@ function seekStopRoom(room) {
 // ---------- HTTP ----------
 
 app.get("/", (req, res) => {
-  res.status(200).send("GUNSHOT V71 multiplayer server is running.");
+  res.status(200).send("GUNSHOT V72 multiplayer server is running.");
 });
 
 app.get("/health", (req, res) => {
@@ -1468,7 +1468,7 @@ async function start() {
   }
 
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`GUNSHOT V71 server listening on port ${PORT}`);
+    console.log(`GUNSHOT V72 server listening on port ${PORT}`);
   });
 }
 
