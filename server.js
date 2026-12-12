@@ -469,12 +469,19 @@ function profileStatsFor(p) {
 }
 
 function cleanAppearance(d) {
-  const out = {};
-  for (const k of ["visor", "helmet", "armor", "emblem"]) {
-    out[k] = typeof d[k] === "string" ? d[k].slice(0, 40) : null;
-  }
-  out.color = cleanColor(d.color);
-  return out;
+  const HELMETS = ["visor", "full", "scout"];
+  const ARMORS = ["heavy", "light", "none"];
+  const visor = d.visor == null ? null : Number(d.visor);
+  // Emblem is a small uploaded image (data URL). Keep it only if it's a valid image under 150 KB.
+  const emblem = typeof d.emblem === "string" && d.emblem.length <= 150000 &&
+    /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(d.emblem) ? d.emblem : null;
+  return {
+    color: cleanColor(d.color),
+    visor: Number.isFinite(visor) ? visor >>> 0 : null,
+    helmet: HELMETS.includes(d.helmet) ? d.helmet : null,
+    armor: ARMORS.includes(d.armor) ? d.armor : null,
+    emblem
+  };
 }
 
 // ---------- accounts ----------
