@@ -86,6 +86,12 @@ const SCHEMA = `
     key TEXT NOT NULL,
     expires BIGINT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS friendships (
+    user_key TEXT NOT NULL,
+    friend_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    PRIMARY KEY (user_key, friend_key)
+  );
 `;
 
 // In-memory copies, loaded from the database at startup. Writes go to the database too.
@@ -119,6 +125,9 @@ async function initDb() {
   await pool.query("DELETE FROM sessions WHERE expires < $1", [Date.now()]);
   const sess = await pool.query("SELECT * FROM sessions WHERE expires >= $1", [Date.now()]);
   for (const r of sess.rows) sessions.set(r.token, { key: r.key, expires: Number(r.expires) });
+
+  const fr = await pool.query("SELECT * FROM friendships");
+  for (const r of fr.rows) friendMap(r.user_key).set(r.friend_key, r.status);
 
   console.log(`Loaded ${accounts.size} accounts, ${profiles.size} profiles, ${sessions.size} sessions.`);
 }
@@ -179,6 +188,86 @@ setInterval(() => {
   }
   pool.query("DELETE FROM sessions WHERE expires < $1", [now]).catch(dbWarn("Session cleanup"));
 }, 60 * 60 * 1000).unref();
+
+// ---------- friends and presence ----------
+
+const friendships = new Map();   // account key -> Map(other key -> "friend" | "sent" | "received")
+const onlineSockets = new Map(); // account key -> Set of socket ids that are logged in
+
+function friendMap(key) {
+  let m = friendships.get(key);
+  if (!m) {
+    m = new Map();
+    friendships.set(key, m);
+  }
+  return m;
+}
+
+function getStatus(a, b) {
+  const m = friendships.get(a);
+  return m ? m.get(b) : undefined;
+}
+
+async function dbSetFriend(a, b, status) {
+  await pool.query(
+    `INSERT INTO friendships (user_key, friend_key, status) VALUES ($1, $2, $3)
+     ON CONFLICT (user_key, friend_key) DO UPDATE SET status = $3`,
+    [a, b, status]
+  ).catch(dbWarn("Save friendship"));
+}
+
+async function dbClearFriend(a, b) {
+  await pool.query(
+    "DELETE FROM friendships WHERE (user_key = $1 AND friend_key = $2) OR (user_key = $2 AND friend_key = $1)",
+    [a, b]
+  ).catch(dbWarn("Delete friendship"));
+}
+
+// Sets both sides of a friendship: sa is a's view of b, sb is b's view of a.
+function setPair(a, b, sa, sb) {
+  friendMap(a).set(b, sa);
+  dbSetFriend(a, b, sa);
+  friendMap(b).set(a, sb);
+  dbSetFriend(b, a, sb);
+}
+
+function clearPair(a, b) {
+  friendships.get(a)?.delete(b);
+  friendships.get(b)?.delete(a);
+  dbClearFriend(a, b);
+}
+
+function trackOnline(socket, key) {
+  untrackOnline(socket);
+  socket.data.accountKey = key;
+  let set = onlineSockets.get(key);
+  if (!set) {
+    set = new Set();
+    onlineSockets.set(key, set);
+  }
+  set.add(socket.id);
+}
+
+function untrackOnline(socket) {
+  const key = socket.data.accountKey;
+  if (!key) return;
+  const set = onlineSockets.get(key);
+  if (set) {
+    set.delete(socket.id);
+    if (set.size === 0) onlineSockets.delete(key);
+  }
+  socket.data.accountKey = null;
+}
+
+function notifyFriend(key) {
+  for (const sid of onlineSockets.get(key) || []) io.to(sid).emit("friends:update");
+}
+
+function avatarOf(key) {
+  const acc = accounts.get(key);
+  const p = acc && profiles.get(acc.profileId);
+  return (p && p.appearance && p.appearance.avatar) || null;
+}
 
 // ---------- rate limiting ----------
 
@@ -418,6 +507,7 @@ function startSession(socket, key) {
   // Once logged in, the account's profile is the only one this socket can use.
   socket.data.accountProfileId = acc.profileId;
   socket.data.accountName = acc.username;
+  trackOnline(socket, key);
 
   socket.emit("profileStats", profileStatsFor(getProfile(acc.profileId)));
   return { ok: true, token, username: acc.username };
@@ -825,6 +915,105 @@ io.on("connection", (socket) => {
     dbDeleteSession(token);
     socket.data.accountProfileId = null;
     socket.data.accountName = null;
+    untrackOnline(socket);
+  }));
+
+  socket.on("disconnect", () => untrackOnline(socket));
+
+  function accountKeyOrError(ack) {
+    if (socket.data.accountKey) return socket.data.accountKey;
+    ack({ ok: false, error: "Log in first." });
+    return null;
+  }
+
+  socket.on("friends:list", safe("friends:list", (data, ack) => {
+    if (typeof ack !== "function") return;
+    const key = accountKeyOrError(ack);
+    if (!key) return;
+
+    const friends = [];
+    const requests = [];
+    for (const [other, status] of friendMap(key)) {
+      const acc = accounts.get(other);
+      if (!acc) continue;
+      if (status === "friend") {
+        friends.push({ username: acc.username, avatar: avatarOf(other), online: onlineSockets.has(other) });
+      } else if (status === "received") {
+        requests.push({ username: acc.username, avatar: avatarOf(other) });
+      }
+    }
+    friends.sort((a, b) => a.username.localeCompare(b.username));
+    ack({ ok: true, friends, requests });
+  }));
+
+  socket.on("friends:request", safe("friends:request", (data, ack) => {
+    if (typeof ack !== "function") return;
+    if (!takeTokens(socket, "friendReq", 0.5, 3)) return ack({ ok: false, error: "Slow down." });
+    const key = accountKeyOrError(ack);
+    if (!key) return;
+
+    const other = String(obj(data).username || "").toLowerCase();
+    if (!accounts.has(other)) return ack({ ok: false, error: "No player with that name." });
+    if (other === key) return ack({ ok: false, error: "That's you." });
+
+    const status = getStatus(key, other);
+    if (status === "friend") return ack({ ok: false, error: "You're already friends." });
+    if (status === "sent") return ack({ ok: false, error: "Request already sent." });
+    if (status === "received") {
+      setPair(key, other, "friend", "friend");
+      notifyFriend(other);
+      return ack({ ok: true, message: "Friend request accepted." });
+    }
+
+    setPair(key, other, "sent", "received");
+    notifyFriend(other);
+    ack({ ok: true, message: "Request sent." });
+  }));
+
+  socket.on("friends:respond", safe("friends:respond", (data, ack) => {
+    if (typeof ack !== "function") return;
+    const key = accountKeyOrError(ack);
+    if (!key) return;
+
+    const other = String(obj(data).username || "").toLowerCase();
+    if (getStatus(key, other) !== "received") return ack({ ok: false, error: "No request from that player." });
+
+    if (obj(data).accept) setPair(key, other, "friend", "friend");
+    else clearPair(key, other);
+
+    notifyFriend(other);
+    ack({ ok: true });
+  }));
+
+  socket.on("friends:remove", safe("friends:remove", (data, ack) => {
+    if (typeof ack !== "function") return;
+    const key = accountKeyOrError(ack);
+    if (!key) return;
+
+    const other = String(obj(data).username || "").toLowerCase();
+    if (!getStatus(key, other)) return ack({ ok: false, error: "Not on your friends list." });
+
+    clearPair(key, other);
+    notifyFriend(other);
+    ack({ ok: true });
+  }));
+
+  socket.on("profile:avatar", safe("profile:avatar", (data, ack) => {
+    if (typeof ack !== "function") return;
+    if (!socket.data.accountProfileId) return ack({ ok: false, error: "Log in to choose a picture." });
+
+    // Accept only a small base64 JPEG, PNG or WebP. The client sends 128x128 JPEGs.
+    const image = String(obj(data).image || "");
+    if (image.length > 150000 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image)) {
+      return ack({ ok: false, error: "Picture must be a JPEG, PNG or WebP under 100 KB." });
+    }
+
+    const prof = getProfile(socket.data.accountProfileId);
+    prof.appearance = { ...(prof.appearance || cleanAppearance({})), avatar: image };
+    prof.updatedAt = Date.now();
+    markProfileDirty(socket.data.accountProfileId);
+    socket.emit("profileStats", profileStatsFor(prof));
+    ack({ ok: true });
   }));
 
   // ---- lobby and identity ----
@@ -854,7 +1043,7 @@ io.on("connection", (socket) => {
       me.profileId = pid;
       const prof = getProfile(pid);
       prof.name = me.name;
-      prof.appearance = cleanAppearance(d);
+      prof.appearance = { ...cleanAppearance(d), avatar: (prof.appearance && prof.appearance.avatar) || null };
       prof.updatedAt = Date.now();
       markProfileDirty(pid);
       socket.emit("profileStats", profileStatsFor(prof));
