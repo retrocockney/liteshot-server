@@ -1,15 +1,15 @@
 "use strict";
-// GUNSHOT V71 server: adds persistent profiles, career KD and front-menu profile panel.
 
-// GUNSHOT + SEEK multiplayer server (one game, one server).
+// GUNSHOT V71 server: Postgres (Neon) storage for accounts, profiles and sessions.
 //   GUNSHOT: default namespace, separate rooms per map and game mode.
 //   SEEK:    "/seek" namespace, 4-digit private rooms.
+// Requires the DATABASE_URL environment variable (set in Render's Environment settings).
 
-const fs = require("fs");
-const path = require("path");
+const crypto = require("crypto");
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
+const { Pool } = require("pg");
 
 // ---------- config ----------
 
@@ -28,8 +28,6 @@ const MAX_HP = 100;
 const RESPAWN_MS = 2500;
 const PICKUP_RESPAWN_MS = 20 * 1000;
 
-// Hit validation. Damage caps match the client's weapon table.
-// Headshots multiply damage by 2.5 on the client, so the cap includes that.
 const HEADSHOT_MULT = 2.5;
 const WEAPON_FIRE_MS = {
   Rifle: 120, Pistol: 300, Shotgun: 500, Sniper: 900, Chaingun: 70,
@@ -37,26 +35,15 @@ const WEAPON_FIRE_MS = {
 };
 const WEAPON_PELLETS = { Shotgun: 5, TANK: 64, Grenade: 64, Melee: 64 };
 const WEAPON_MAX_DAMAGE = {
-  Rifle: 18,
-  Pistol: 25,
-  Shotgun: 14,
-  Sniper: 85,
-  Chaingun: 12,
-  Revolver: 60,
-  SMG: 5,
-  TANK: 80,
-  Grenade: 80,
-  Melee: 40,
-  Bot: 60
+  Rifle: 18, Pistol: 25, Shotgun: 14, Sniper: 85, Chaingun: 12,
+  Revolver: 60, SMG: 5, TANK: 80, Grenade: 80, Melee: 40, Bot: 60
 };
 
-// Movement clamp (units per second). Tune from real play logs.
 const MAX_FOOT_SPEED = 150;
 const MAX_VEHICLE_SPEED = 400;
 const MAX_VERTICAL_SPEED = 200;
 const MOVE_VIOLATIONS_BEFORE_RESYNC = 5;
 
-// SEEK settings
 const SEEK_BLIND_TIME = 20;
 const SEEK_HUNT_TIME = 300;
 const SEEK_CATCH_RANGE = 6.5;
@@ -67,84 +54,134 @@ const MAX_SEEK_ROOMS = 300;
 const SEEK_QUICK_SIZE = 5;
 const SEEK_QUICK_COUNTDOWN_MS = 3000;
 
-// ---------- state ----------
+const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 
-const rooms = new Map();
-const customMapRooms = new Map();
-const seekRooms = new Map();      // code -> room
-const seekSocketRoom = new Map(); // socket.id -> code
-const seekQueues = { bedroom: [], kitchen: [] }; // map -> [{ id, name }]
-const seekQueued = new Map();     // socket.id -> map
+// ---------- database ----------
 
-// ---------- profiles (career stats and saved looks, keyed by a per-browser id) ----------
-
-const PROFILE_FILE = process.env.PROFILE_FILE || path.join(__dirname, "profiles.json");
-const profiles = new Map();
-let profileSaveTimer = null;
-
-try {
-  const raw = JSON.parse(fs.readFileSync(PROFILE_FILE, "utf8"));
-  for (const [id, p] of Object.entries(raw)) profiles.set(id, p);
-} catch (err) {
-  // No file yet, or unreadable: start empty.
+if (!process.env.DATABASE_URL) {
+  console.error("DATABASE_URL is not set. Add it in Render's Environment settings.");
+  process.exit(1);
 }
 
-function saveProfilesSoon() {
-  if (profileSaveTimer) return;
-  profileSaveTimer = setTimeout(() => {
-    profileSaveTimer = null;
-    const out = Object.fromEntries(profiles);
-    fs.writeFile(PROFILE_FILE, JSON.stringify(out), (err) => {
-      if (err) console.error("Profile save failed:", err);
-    });
-  }, 2000);
-}
-
-function validProfileId(value) {
-  return typeof value === "string" && /^[a-zA-Z0-9_-]{6,40}$/.test(value) ? value : null;
-}
-
-function getProfile(id) {
-  let p = profiles.get(id);
-  if (!p) {
-    p = { kills: 0, deaths: 0, matches: 0, name: "Player", appearance: null, updatedAt: Date.now() };
-    profiles.set(id, p);
-  }
-  return p;
-}
-
-function profileStatsFor(p) {
-  const kd = p.deaths ? +(p.kills / p.deaths).toFixed(2) : p.kills;
-  return { kills: p.kills, deaths: p.deaths, matches: p.matches, kd, name: p.name, appearance: p.appearance };
-}
-
-// Look settings saved from the client. Only known keys, and short strings only.
-function cleanAppearance(d) {
-  const out = {};
-  for (const k of ["visor", "helmet", "armor", "emblem"]) {
-    out[k] = typeof d[k] === "string" ? d[k].slice(0, 40) : null;
-  }
-  out.color = cleanColor(d.color);
-  return out;
-}
-
-// ---------- app setup ----------
-
-const app = express();
-app.set("trust proxy", 1);
-
-const server = http.createServer(app);
-
-const io = new Server(server, {
-  cors: { origin: "*", methods: ["GET", "POST"] },
-  maxHttpBufferSize: 1e6,
-  pingTimeout: 30000,
-  pingInterval: 25000
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false } // Neon requires SSL
 });
+
+const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS accounts (
+    key TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS profiles (
+    id TEXT PRIMARY KEY,
+    data JSONB NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    key TEXT NOT NULL,
+    expires BIGINT NOT NULL
+  );
+`;
+
+// In-memory copies, loaded from the database at startup. Writes go to the database too.
+const accounts = new Map();   // lowercase username -> { username, salt, hash, profileId, createdAt }
+const profiles = new Map();   // profile id -> { kills, deaths, matches, name, appearance, updatedAt }
+const sessions = new Map();   // token -> { key, expires }
+const dirtyProfiles = new Set();
+let flushTimer = null;
+
+function dbWarn(label) {
+  return (err) => console.error(`${label} failed:`, err.message);
+}
+
+async function initDb() {
+  await pool.query(SCHEMA);
+
+  const acc = await pool.query("SELECT * FROM accounts");
+  for (const r of acc.rows) {
+    accounts.set(r.key, {
+      username: r.username,
+      salt: r.salt,
+      hash: r.hash,
+      profileId: r.profile_id,
+      createdAt: Number(r.created_at)
+    });
+  }
+
+  const prof = await pool.query("SELECT * FROM profiles");
+  for (const r of prof.rows) profiles.set(r.id, r.data);
+
+  await pool.query("DELETE FROM sessions WHERE expires < $1", [Date.now()]);
+  const sess = await pool.query("SELECT * FROM sessions WHERE expires >= $1", [Date.now()]);
+  for (const r of sess.rows) sessions.set(r.token, { key: r.key, expires: Number(r.expires) });
+
+  console.log(`Loaded ${accounts.size} accounts, ${profiles.size} profiles, ${sessions.size} sessions.`);
+}
+
+async function dbSaveAccount(key) {
+  const a = accounts.get(key);
+  if (!a) return;
+  await pool.query(
+    `INSERT INTO accounts (key, username, salt, hash, profile_id, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (key) DO UPDATE SET username = $2, salt = $3, hash = $4, profile_id = $5`,
+    [key, a.username, a.salt, a.hash, a.profileId, a.createdAt]
+  ).catch(dbWarn("Save account"));
+}
+
+async function dbSaveSession(token, s) {
+  await pool.query(
+    `INSERT INTO sessions (token, key, expires) VALUES ($1, $2, $3)
+     ON CONFLICT (token) DO UPDATE SET expires = $3`,
+    [token, s.key, s.expires]
+  ).catch(dbWarn("Save session"));
+}
+
+async function dbDeleteSession(token) {
+  await pool.query("DELETE FROM sessions WHERE token = $1", [token])
+    .catch(dbWarn("Delete session"));
+}
+
+// Profiles change often (every kill), so they're batched and written every 2 seconds.
+function markProfileDirty(id) {
+  if (!id) return;
+  dirtyProfiles.add(id);
+  if (!flushTimer) {
+    flushTimer = setTimeout(flushProfiles, 2000);
+  }
+}
+
+async function flushProfiles() {
+  flushTimer = null;
+  const ids = [...dirtyProfiles];
+  dirtyProfiles.clear();
+  for (const id of ids) {
+    const data = profiles.get(id);
+    if (!data) continue;
+    await pool.query(
+      `INSERT INTO profiles (id, data) VALUES ($1, $2)
+       ON CONFLICT (id) DO UPDATE SET data = $2`,
+      [id, JSON.stringify(data)]
+    ).catch(dbWarn("Save profile"));
+  }
+}
+
+// Once an hour, remove expired sessions from memory and the database.
+setInterval(() => {
+  const now = Date.now();
+  for (const [token, s] of sessions) {
+    if (s.expires < now) sessions.delete(token);
+  }
+  pool.query("DELETE FROM sessions WHERE expires < $1", [now]).catch(dbWarn("Session cleanup"));
+}, 60 * 60 * 1000).unref();
 
 // ---------- rate limiting ----------
 
-// Token bucket per socket and per action. `rate` tokens are added per second, up to `burst`.
 function takeTokens(socket, key, rate, burst, cost = 1) {
   const now = Date.now();
   if (!socket.data.buckets) socket.data.buckets = {};
@@ -157,7 +194,25 @@ function takeTokens(socket, key, rate, burst, cost = 1) {
   return true;
 }
 
-// ---------- LiteShot helpers ----------
+// ---------- helpers ----------
+
+const rooms = new Map();
+const customMapRooms = new Map();
+const seekRooms = new Map();
+const seekSocketRoom = new Map();
+const seekQueues = { bedroom: [], kitchen: [] };
+const seekQueued = new Map();
+
+const app = express();
+app.set("trust proxy", 1);
+const server = http.createServer(app);
+
+const io = new Server(server, {
+  cors: { origin: "*", methods: ["GET", "POST"] },
+  maxHttpBufferSize: 1e6,
+  pingTimeout: 30000,
+  pingInterval: 25000
+});
 
 function obj(value) {
   return value && typeof value === "object" ? value : {};
@@ -198,7 +253,6 @@ function cleanColor(value) {
   return Number.isFinite(color) ? color >>> 0 : 0x00ffcc;
 }
 
-// Custom maps: accept only plain objects within the size limits.
 function safeLevel(value) {
   if (!value || typeof value !== "object") return null;
   let json;
@@ -219,7 +273,6 @@ function pickupKey(kind, id) {
 
 function getRoom(mapName, mode = "ffa") {
   let room = rooms.get(mapName);
-
   if (!room) {
     room = {
       players: new Map(),
@@ -233,10 +286,8 @@ function getRoom(mapName, mode = "ffa") {
       breakTimer: null,
       wipe: null
     };
-
     rooms.set(mapName, room);
   }
-
   return room;
 }
 
@@ -307,6 +358,71 @@ function safe(name, fn) {
   };
 }
 
+// ---------- profiles ----------
+
+function validProfileId(value) {
+  return typeof value === "string" && /^[a-zA-Z0-9_-]{6,40}$/.test(value) ? value : null;
+}
+
+function getProfile(id) {
+  let p = profiles.get(id);
+  if (!p) {
+    p = { kills: 0, deaths: 0, matches: 0, name: "Player", appearance: null, updatedAt: Date.now() };
+    profiles.set(id, p);
+    markProfileDirty(id);
+  }
+  return p;
+}
+
+function profileStatsFor(p) {
+  const kd = p.deaths ? +(p.kills / p.deaths).toFixed(2) : p.kills;
+  return { kills: p.kills, deaths: p.deaths, matches: p.matches, kd, name: p.name, appearance: p.appearance };
+}
+
+function cleanAppearance(d) {
+  const out = {};
+  for (const k of ["visor", "helmet", "armor", "emblem"]) {
+    out[k] = typeof d[k] === "string" ? d[k].slice(0, 40) : null;
+  }
+  out.color = cleanColor(d.color);
+  return out;
+}
+
+// ---------- accounts ----------
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(password, salt, 64).toString("hex");
+}
+
+function checkPassword(acc, password) {
+  const a = Buffer.from(hashPassword(password, acc.salt), "hex");
+  const b = Buffer.from(acc.hash, "hex");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function validUsername(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_]{3,16}$/.test(value);
+}
+
+function validPassword(value) {
+  return typeof value === "string" && value.length >= 6 && value.length <= 100;
+}
+
+function startSession(socket, key) {
+  const acc = accounts.get(key);
+  const token = crypto.randomBytes(32).toString("hex");
+  const s = { key, expires: Date.now() + SESSION_MS };
+  sessions.set(token, s);
+  dbSaveSession(token, s);
+
+  // Once logged in, the account's profile is the only one this socket can use.
+  socket.data.accountProfileId = acc.profileId;
+  socket.data.accountName = acc.username;
+
+  socket.emit("profileStats", profileStatsFor(getProfile(acc.profileId)));
+  return { ok: true, token, username: acc.username };
+}
+
 // ---------- LiteShot match and kill logic ----------
 
 function stopRoomTimers(room) {
@@ -336,9 +452,9 @@ function startMatch(mapName) {
       const prof = getProfile(p.profileId);
       prof.matches += 1;
       prof.updatedAt = Date.now();
+      markProfileDirty(p.profileId);
     }
   }
-  saveProfilesSoon();
 
   room.match = { endsAt: Date.now() + MATCH_MS };
   io.to(mapName).emit("matchStart", {
@@ -380,28 +496,12 @@ function endMatch(mapName) {
   }, MATCH_BREAK_MS);
 }
 
-// Called once per lethal hit. Records the kill and death, tells every client,
-// and schedules the respawn. The server is the only source of kill and death counts.
+// Records a validated kill and death, tells the clients, and schedules the respawn.
 function killPlayer(mapName, room, victim, killer, weapon) {
   victim.hp = 0;
   victim.alive = false;
   victim.deaths += 1;
   if (killer && killer.id !== victim.id) killer.kills += 1;
-
-  // Career stats: only server-validated kills and deaths count.
-  const vProf = victim.profileId && profiles.get(victim.profileId);
-  if (vProf) {
-    vProf.deaths += 1;
-    vProf.updatedAt = Date.now();
-    io.to(victim.id).emit("profileStats", profileStatsFor(vProf));
-  }
-  const kProf = killer && killer.id !== victim.id && killer.profileId && profiles.get(killer.profileId);
-  if (kProf) {
-    kProf.kills += 1;
-    kProf.updatedAt = Date.now();
-    io.to(killer.id).emit("profileStats", profileStatsFor(kProf));
-  }
-  if (vProf || kProf) saveProfilesSoon();
 
   io.to(mapName).emit("playerDown", {
     victimId: victim.id,
@@ -410,6 +510,22 @@ function killPlayer(mapName, room, victim, killer, weapon) {
     killerName: killer ? killer.name : "",
     weapon
   });
+
+  // Career stats: only server-validated kills and deaths count.
+  const vProf = victim.profileId && profiles.get(victim.profileId);
+  if (vProf) {
+    vProf.deaths += 1;
+    vProf.updatedAt = Date.now();
+    markProfileDirty(victim.profileId);
+    io.to(victim.id).emit("profileStats", profileStatsFor(vProf));
+  }
+  const kProf = killer && killer.id !== victim.id && killer.profileId && profiles.get(killer.profileId);
+  if (kProf) {
+    kProf.kills += 1;
+    kProf.updatedAt = Date.now();
+    markProfileDirty(killer.profileId);
+    io.to(killer.id).emit("profileStats", profileStatsFor(kProf));
+  }
 
   clearTimeout(victim.respawnTimer);
   victim.respawnTimer = setTimeout(() => {
@@ -432,7 +548,6 @@ function releaseVehicleOf(mapName, room, socketId) {
   }
 }
 
-// Co-op wave state. The host runs the waves and the server relays them.
 function wipeStart(mapName, room) {
   room.wipe = { host: null, spots: [], bots: new Map() };
 }
@@ -553,7 +668,7 @@ function seekStopRoom(room) {
 // ---------- HTTP ----------
 
 app.get("/", (req, res) => {
-  res.status(200).send("GUNSHOT + SEEK multiplayer server is running.");
+  res.status(200).send("GUNSHOT V71 multiplayer server is running.");
 });
 
 app.get("/health", (req, res) => {
@@ -564,11 +679,11 @@ app.get("/health", (req, res) => {
     players: io.engine.clientsCount,
     rooms: rooms.size,
     seekRooms: seekRooms.size,
-    hostedCustomMaps: customMapRooms.size
+    hostedCustomMaps: customMapRooms.size,
+    accounts: accounts.size
   });
 });
 
-// Live GUNSHOT room state, including which online modes are currently active.
 app.get("/status", (req, res) => {
   const activeRooms = [...rooms.entries()].map(([key, room]) => ({
     room: key,
@@ -582,7 +697,7 @@ app.get("/status", (req, res) => {
   res.json({ status: "ok", activeRooms });
 });
 
-// ---------- LiteShot sockets (default namespace) ----------
+// ---------- GUNSHOT sockets (default namespace) ----------
 
 io.on("connection", (socket) => {
   const baseMapName = cleanMap(socket.handshake.query?.map);
@@ -651,42 +766,68 @@ io.on("connection", (socket) => {
     return r && me ? { room: r, me } : null;
   }
 
-  socket.on("requestCustomMap", safe("requestCustomMap", (data) => {
-    if (!takeTokens(socket, "customReq", 0.5, 2)) return;
-    const roomId = obj(data).roomId || baseMapName;
-    if (roomId !== baseMapName || !isCustom(roomId)) return;
-    sendCustomMap();
-  }));
+  // ---- accounts ----
 
-  socket.on("hostCustomMap", safe("hostCustomMap", (data) => {
-    if (!takeTokens(socket, "customHost", 0.2, 1)) return;
+  socket.on("register", safe("register", (data, ack) => {
+    if (typeof ack !== "function") return;
+    if (!takeTokens(socket, "auth", 0.2, 3)) return ack({ ok: false, error: "Slow down." });
     const d = obj(data);
 
-    if (!isCustom(baseMapName) || d.roomId !== baseMapName) return;
+    if (!validUsername(d.username)) return ack({ ok: false, error: "Username: 3-16 letters, numbers or _." });
+    if (!validPassword(d.password)) return ack({ ok: false, error: "Password: 6-100 characters." });
 
-    const level = safeLevel(d.level);
+    const key = d.username.toLowerCase();
+    if (accounts.has(key)) return ack({ ok: false, error: "That username is taken." });
 
-    if (!level) {
-      socket.emit("customMapHostError", { reason: "Invalid map or map exceeds the size limit." });
-      return;
-    }
+    // Keep the guest's career stats if this browser had a profile that no account owns yet.
+    const guest = validProfileId(d.guestProfileId);
+    const owned = guest && [...accounts.values()].some(a => a.profileId === guest);
+    const profileId = guest && !owned ? guest : "a" + crypto.randomBytes(8).toString("hex");
 
-    const current = customMapRooms.get(baseMapName);
-
-    if (current && current.hostSocketId !== socket.id) {
-      socket.emit("customMapHostError", { reason: "Another player is hosting this map." });
-      return;
-    }
-
-    customMapRooms.set(baseMapName, {
-      hostSocketId: socket.id,
-      level,
-      publishedAt: Date.now()
+    const salt = crypto.randomBytes(16).toString("hex");
+    accounts.set(key, {
+      username: d.username,
+      salt,
+      hash: hashPassword(d.password, salt),
+      profileId,
+      createdAt: Date.now()
     });
+    dbSaveAccount(key);
 
-    socket.emit("customMapHostAck", { roomId: baseMapName });
-    socket.to(mapName).emit("customMapData", { roomId: baseMapName, level });
+    ack(startSession(socket, key));
   }));
+
+  socket.on("login", safe("login", (data, ack) => {
+    if (typeof ack !== "function") return;
+    if (!takeTokens(socket, "auth", 0.2, 3)) return ack({ ok: false, error: "Slow down." });
+    const d = obj(data);
+    const key = String(d.username || "").toLowerCase();
+    const acc = accounts.get(key);
+
+    if (!acc || typeof d.password !== "string" || !checkPassword(acc, d.password)) {
+      return ack({ ok: false, error: "Wrong username or password." });
+    }
+    ack(startSession(socket, key));
+  }));
+
+  socket.on("resume", safe("resume", (data, ack) => {
+    if (typeof ack !== "function") return;
+    if (!takeTokens(socket, "auth", 0.5, 5)) return ack({ ok: false });
+    const token = String(obj(data).token || "");
+    const s = sessions.get(token);
+    if (!s || s.expires < Date.now() || !accounts.has(s.key)) return ack({ ok: false });
+    ack(startSession(socket, s.key));
+  }));
+
+  socket.on("logout", safe("logout", (data) => {
+    const token = String(obj(data).token || "");
+    sessions.delete(token);
+    dbDeleteSession(token);
+    socket.data.accountProfileId = null;
+    socket.data.accountName = null;
+  }));
+
+  // ---- lobby and identity ----
 
   socket.on("setIdentity", safe("setIdentity", (data) => {
     if (!takeTokens(socket, "identity", 1, 5)) return;
@@ -707,14 +848,15 @@ io.on("connection", (socket) => {
 
     socket.data.playerName = me.name;
 
-    const pid = validProfileId(d.profileId);
+    // A logged-in socket always uses its account's profile; guests use their browser's id.
+    const pid = socket.data.accountProfileId || validProfileId(d.profileId);
     if (pid) {
       me.profileId = pid;
       const prof = getProfile(pid);
       prof.name = me.name;
       prof.appearance = cleanAppearance(d);
       prof.updatedAt = Date.now();
-      saveProfilesSoon();
+      markProfileDirty(pid);
       socket.emit("profileStats", profileStatsFor(prof));
     }
 
@@ -773,8 +915,6 @@ io.on("connection", (socket) => {
     const z = num(d.z);
     const now = Date.now();
 
-    // Reject jumps faster than a player could travel. After several rejections
-    // in a row, accept the new position (covers respawns and lag spikes).
     if (me.movedAt) {
       const dt = Math.min(2, (now - me.movedAt) / 1000) + 0.25;
       const maxFlat = (me.vehicleId ? MAX_VEHICLE_SPEED : MAX_FOOT_SPEED) * dt;
@@ -825,15 +965,12 @@ io.on("connection", (socket) => {
 
     const target = r.players.get(String(d.targetId));
 
-    // Co-op: the wave host's bots may damage any player, the host included.
     const isBotHit = String(d.weapon) === "Bot" && r.mode === "coop" && !!r.wipe && r.wipe.host === socket.id;
     if (!target || (target.id === me.id && !isBotHit) || !target.alive || !me.alive) return;
     if (isBotHit && !takeTokens(socket, "botHit", 30, 60)) return;
 
-    // Team modes: no friendly fire.
     if (r.mode !== "ffa" && r.mode !== "coop" && target.team === me.team) return;
 
-    // Weapon must be a known name, and damage must fit that weapon (headshots included).
     const weapon = String(d.weapon || "Unknown").slice(0, 20);
     const cap = WEAPON_MAX_DAMAGE[weapon];
     if (cap === undefined) return;
@@ -841,8 +978,6 @@ io.on("connection", (socket) => {
     const damage = Math.max(0, num(d.damage));
     if (damage <= 0 || damage > Math.ceil(cap * HEADSHOT_MULT)) return;
 
-    // Fire-rate check: a new shot must wait out the weapon's cooldown.
-    // Hits per shot are capped by pellets.
     if (!isBotHit) {
       const now = Date.now();
       const fireMs = WEAPON_FIRE_MS[weapon] || 0;
@@ -867,7 +1002,7 @@ io.on("connection", (socket) => {
   }));
 
   // The client reports its own death, but the server works out deaths from hits.
-  // This event is ignored on purpose so clients cannot inflate their KD.
+  // That event is ignored on purpose so clients cannot inflate their KD.
 
   socket.on("restartMatch", safe("restartMatch", () => {
     if (!ctxOf()) return;
@@ -987,7 +1122,6 @@ io.on("connection", (socket) => {
     io.to(mapName).emit("vehicleChanged", { ...v });
   }));
 
-  // Co-op wave events.
   socket.on("wipeSpots", safe("wipeSpots", (spots) => {
     const ctx = ctxOf();
     if (!ctx || !ctx.room.wipe || ctx.room.wipe.host !== socket.id || !Array.isArray(spots)) return;
@@ -1136,7 +1270,6 @@ seekNsp.on("connection", (socket) => {
     ack && ack({ ok: true });
   });
 
-  // Positions are relayed to the room and not stored beyond the last reported point.
   socket.on("state", (s) => {
     if (!takeTokens(socket, "seekState", 25, 50)) return;
     const code = seekSocketRoom.get(socket.id);
@@ -1159,7 +1292,6 @@ seekNsp.on("connection", (socket) => {
     });
   });
 
-  // Host picks a drop spot; the server relays it to everyone.
   socket.on("crateSpawn", (c) => {
     if (!takeTokens(socket, "seekCrate", 0.5, 2)) return;
     const code = seekSocketRoom.get(socket.id);
@@ -1174,7 +1306,6 @@ seekNsp.on("connection", (socket) => {
     });
   });
 
-  // First claim wins.
   socket.on("claimCrate", (d) => {
     if (!takeTokens(socket, "seekClaim", 5, 10)) return;
     const code = seekSocketRoom.get(socket.id);
@@ -1189,7 +1320,6 @@ seekNsp.on("connection", (socket) => {
     seekNsp.to(code).emit("crateTaken", { id, by: socket.id });
   });
 
-  // Flashbang detonation point; everyone applies the blast locally.
   socket.on("flashAt", (f) => {
     if (!takeTokens(socket, "seekFlash", 2, 4)) return;
     const code = seekSocketRoom.get(socket.id);
@@ -1202,7 +1332,6 @@ seekNsp.on("connection", (socket) => {
     });
   });
 
-  // Grapple hit: the server checks seeker, target, and rough range.
   socket.on("catch", (d) => {
     if (!takeTokens(socket, "seekCatch", 5, 8)) return;
     const code = seekSocketRoom.get(socket.id);
@@ -1330,21 +1459,28 @@ function seekLeave(socket) {
 
 // ---------- startup and shutdown ----------
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`GUNSHOT + SEEK server listening on port ${PORT}`);
-});
-
-function shutdown(signal) {
-  console.log(`${signal} received, shutting down`);
-
+async function start() {
   try {
-    fs.writeFileSync(PROFILE_FILE, JSON.stringify(Object.fromEntries(profiles)));
+    await initDb();
   } catch (err) {
-    console.error("Profile save on shutdown failed:", err);
+    console.error("Database setup failed. Check DATABASE_URL:", err.message);
+    process.exit(1);
   }
+
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`GUNSHOT V71 server listening on port ${PORT}`);
+  });
+}
+
+async function shutdown(signal) {
+  console.log(`${signal} received, shutting down`);
 
   for (const room of rooms.values()) stopRoomTimers(room);
   for (const room of seekRooms.values()) seekStopRoom(room);
+
+  if (flushTimer) clearTimeout(flushTimer);
+  await flushProfiles().catch(dbWarn("Final profile save"));
+  await pool.end().catch(() => {});
 
   io.close(() => {
     server.close(() => process.exit(0));
@@ -1360,8 +1496,9 @@ process.on("unhandledRejection", (err) => {
   console.error("Unhandled rejection:", err);
 });
 
-// A crash leaves state inconsistent, so exit and let the host restart the process.
 process.on("uncaughtException", (err) => {
   console.error("Uncaught exception, exiting:", err);
   process.exit(1);
 });
+
+start();
