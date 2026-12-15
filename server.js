@@ -46,7 +46,9 @@ const MOVE_VIOLATIONS_BEFORE_RESYNC = 5;
 
 const SEEK_BLIND_TIME = 20;
 const SEEK_HUNT_TIME = 300;
-const SEEK_CATCH_RANGE = 6.5;
+const SEEK_GRAPPLE_RANGE = 18;
+const SEEK_DRAG_CAPTURE_RANGE = 0.9;
+const SEEK_DRAG_SPEED = 14;
 const SEEK_MIN_PLAYERS = 2;
 const SEEK_MAX_PLAYERS = 8;
 const SEEK_CRATE_EVERY = 20;
@@ -703,6 +705,7 @@ function seekLobby(room) {
     host: room.host,
     count: room.players.size,
     max: room.max,
+    map: room.map === "kitchen" ? "kitchen" : "bedroom",
     players: [...room.players.values()].map(p => ({ id: p.id, name: p.name }))
   };
 }
@@ -724,6 +727,11 @@ function seekStartRound(nsp, room) {
   room.blindT = SEEK_BLIND_TIME;
   room.timeLeft = SEEK_HUNT_TIME;
   room.claimed = new Set();
+  room.grapple = null;
+  for (const p of room.players.values()) {
+    p.pos = null;
+    p.grappledBy = null;
+  }
 
   nsp.to(room.code).emit("roundStart", {
     blindT: room.blindT,
@@ -764,9 +772,12 @@ function seekEndRound(nsp, room, winner) {
   seekStopRoom(room);
   room.phase = "lobby";
   room.claimed = null;
+  room.grapple = null;
   for (const p of room.players.values()) {
     p.found = false;
     p.role = "hider";
+    p.grappledBy = null;
+    p.pos = null;
   }
   nsp.to(room.code).emit("roundEnd", { winner });
   nsp.to(room.code).emit("lobby", seekLobby(room));
@@ -1443,9 +1454,11 @@ seekNsp.on("connection", (socket) => {
     const room = {
       code,
       host: socket.id,
-      max: seekNum(d.maxPlayers, 2, SEEK_MAX_PLAYERS, 5),
+      max: Math.floor(seekNum(d.maxPlayers, 2, SEEK_MAX_PLAYERS, 5)),
+      map: d.map === "kitchen" ? "kitchen" : "bedroom",
       players: new Map(),
       phase: "lobby",
+      grapple: null,
       blindT: SEEK_BLIND_TIME,
       timeLeft: SEEK_HUNT_TIME,
       tickTimer: null,
@@ -1454,7 +1467,7 @@ seekNsp.on("connection", (socket) => {
     };
 
     seekRooms.set(code, room);
-    room.players.set(socket.id, { id: socket.id, name: seekName(d.name), role: "hider", found: false, pos: null });
+    room.players.set(socket.id, { id: socket.id, name: seekName(d.name), role: "hider", found: false, pos: null, grappledBy: null });
     seekSocketRoom.set(socket.id, code);
     socket.join(code);
 
@@ -1472,12 +1485,23 @@ seekNsp.on("connection", (socket) => {
     if (room.phase !== "lobby") return ack && ack({ ok: false, error: "That match is already running." });
     if (room.players.size >= room.max) return ack && ack({ ok: false, error: "Room is full." });
 
-    room.players.set(socket.id, { id: socket.id, name: seekName(d.name), role: "hider", found: false, pos: null });
+    room.players.set(socket.id, { id: socket.id, name: seekName(d.name), role: "hider", found: false, pos: null, grappledBy: null });
     seekSocketRoom.set(socket.id, code);
     socket.join(code);
 
     ack && ack({ ok: true, code, isHost: room.host === socket.id, count: room.players.size, max: room.max });
     seekNsp.to(code).emit("lobby", seekLobby(room));
+  });
+
+  socket.on("setMap", (data, ack) => {
+    const room = seekRooms.get(seekSocketRoom.get(socket.id));
+    if (!room || room.host !== socket.id) return ack && ack({ ok: false, error: "Only the host can change the map." });
+    if (room.phase !== "lobby") return ack && ack({ ok: false, error: "The match has already started." });
+    const map = data && data.map === "kitchen" ? "kitchen" : data && data.map === "bedroom" ? "bedroom" : null;
+    if (!map) return ack && ack({ ok: false, error: "Invalid map." });
+    room.map = map;
+    seekNsp.to(room.code).emit("lobby", seekLobby(room));
+    if (ack) ack({ ok: true, map });
   });
 
   socket.on("start", (data, ack) => {
@@ -1498,9 +1522,10 @@ seekNsp.on("connection", (socket) => {
 
     const room = seekRooms.get(code);
     const me = room && room.players.get(socket.id);
-    const x = seekNum(s.x, -1e4, 1e4, 0);
-    const z = seekNum(s.z, -1e4, 1e4, 0);
-    if (me) me.pos = { x, z };
+    if (!room || !me || !["blind", "hunt"].includes(room.phase) || me.found || me.grappledBy) return;
+    const x = seekNum(s.x, -5, 65, 5);
+    const z = seekNum(s.z, -5, 53, 5);
+    me.pos = { x, z };
 
     socket.volatile.to(code).emit("state", {
       id: socket.id,
@@ -1553,28 +1578,67 @@ seekNsp.on("connection", (socket) => {
     });
   });
 
-  socket.on("catch", (d) => {
-    if (!takeTokens(socket, "seekCatch", 5, 8)) return;
+  socket.on("grappleRequest", (d, ack) => {
+    if (!takeTokens(socket, "seekCatch", 5, 8)) return ack && ack({ ok: false, error: "Slow down." });
     const code = seekSocketRoom.get(socket.id);
     const room = seekRooms.get(code);
-
-    if (!room || room.phase !== "hunt" || !d) return;
+    if (!room || room.phase !== "hunt" || room.grapple) return ack && ack({ ok: false, error: "Grapple unavailable." });
 
     const seeker = room.players.get(socket.id);
-    const target = room.players.get(String(d.targetId));
-
-    if (!seeker || seeker.role !== "seeker") return;
-    if (!target || target.role !== "hider" || target.found) return;
-
-    if (seeker.pos && target.pos) {
-      const dist = Math.hypot(seeker.pos.x - target.pos.x, seeker.pos.z - target.pos.z);
-      if (dist > SEEK_CATCH_RANGE) return;
+    const target = room.players.get(String(d && d.targetId));
+    if (!seeker || seeker.role !== "seeker" || seeker.found || !seeker.pos) {
+      return ack && ack({ ok: false, error: "Only the seeker can grapple." });
+    }
+    if (!target || target.role !== "hider" || target.found || target.grappledBy || !target.pos) {
+      return ack && ack({ ok: false, error: "Target is no longer available." });
     }
 
-    target.found = true;
-    seekNsp.to(code).emit("caught", { id: target.id });
+    const dist = Math.hypot(seeker.pos.x - target.pos.x, seeker.pos.z - target.pos.z);
+    if (dist > SEEK_GRAPPLE_RANGE) return ack && ack({ ok: false, error: "Target is too far away." });
 
-    if (seekAliveHiders(room) === 0) seekEndRound(seekNsp, room, "seeker");
+    room.grapple = { seekerId: socket.id, targetId: target.id, lastMoveAt: Date.now() };
+    target.grappledBy = socket.id;
+    seekNsp.to(code).emit("grappleStart", { seekerId: socket.id, targetId: target.id });
+    if (ack) ack({ ok: true });
+  });
+
+  socket.on("grappleMove", (d) => {
+    if (!takeTokens(socket, "seekGrappleMove", 20, 30)) return;
+    const code = seekSocketRoom.get(socket.id);
+    const room = seekRooms.get(code);
+    const grapple = room && room.grapple;
+    if (!room || room.phase !== "hunt" || !grapple || grapple.seekerId !== socket.id) return;
+
+    const seeker = room.players.get(grapple.seekerId);
+    const target = room.players.get(grapple.targetId);
+    if (!seeker || !target || target.found || !seeker.pos || !target.pos) return;
+
+    const dx = seeker.pos.x - target.pos.x;
+    const dz = seeker.pos.z - target.pos.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance <= SEEK_DRAG_CAPTURE_RANGE) {
+      target.found = true;
+      target.grappledBy = null;
+      room.grapple = null;
+      seekNsp.to(code).emit("caught", { id: target.id });
+      if (seekAliveHiders(room) === 0) seekEndRound(seekNsp, room, "seeker");
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = Math.max(0.025, Math.min(0.12, (now - grapple.lastMoveAt) / 1000));
+    grapple.lastMoveAt = now;
+    const step = Math.min(distance, SEEK_DRAG_SPEED * elapsed);
+    target.pos = {
+      x: target.pos.x + dx / distance * step,
+      z: target.pos.z + dz / distance * step
+    };
+
+    seekNsp.to(code).emit("grappleMove", {
+      targetId: target.id,
+      x: target.pos.x,
+      z: target.pos.z
+    });
   });
 
   socket.on("quick", (data, ack) => {
@@ -1620,7 +1684,7 @@ function seekMakeQuickMatch(map) {
 
   const room = {
     code, host: group[0].id, max: SEEK_QUICK_SIZE, map,
-    players: new Map(), phase: "lobby",
+    players: new Map(), phase: "lobby", grapple: null,
     blindT: SEEK_BLIND_TIME, timeLeft: SEEK_HUNT_TIME,
     tickTimer: null, crateTimer: null, claimed: null
   };
@@ -1629,7 +1693,7 @@ function seekMakeQuickMatch(map) {
   for (const entry of group) {
     seekQueued.delete(entry.id);
     const sock = seekNsp.sockets.get(entry.id);
-    room.players.set(entry.id, { id: entry.id, name: entry.name, role: "hider", found: false, pos: null });
+    room.players.set(entry.id, { id: entry.id, name: entry.name, role: "hider", found: false, pos: null, grappledBy: null });
     seekSocketRoom.set(entry.id, code);
     if (sock) sock.join(code);
   }
@@ -1656,6 +1720,15 @@ function seekLeave(socket) {
   socket.leave(code);
   if (!room) return;
 
+  const leaving = room.players.get(socket.id);
+  if (room.grapple && (room.grapple.seekerId === socket.id || room.grapple.targetId === socket.id)) {
+    const otherId = room.grapple.seekerId === socket.id ? room.grapple.targetId : room.grapple.seekerId;
+    const other = room.players.get(otherId);
+    if (other) other.grappledBy = null;
+    seekNsp.to(code).emit("grappleCancel", { seekerId: room.grapple.seekerId, targetId: room.grapple.targetId });
+    room.grapple = null;
+  }
+  if (leaving) leaving.grappledBy = null;
   room.players.delete(socket.id);
   seekNsp.to(code).emit("playerLeft", { id: socket.id });
 
