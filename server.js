@@ -595,10 +595,15 @@ function endMatch(mapName) {
 
 // Records a validated kill and death, tells the clients, and schedules the respawn.
 function killPlayer(mapName, room, victim, killer, weapon) {
+  // Mark the player dead first, then release any mount they were using.
+  // The mount itself is not damaged or deleted. Its last known position is
+  // saved so another player can mount it after the rider dies.
   victim.hp = 0;
   victim.alive = false;
   victim.deaths += 1;
   if (killer && killer.id !== victim.id) killer.kills += 1;
+
+  releaseVehicleOf(mapName, room, victim.id);
 
   io.to(mapName).emit("playerDown", {
     victimId: victim.id,
@@ -635,14 +640,26 @@ function killPlayer(mapName, room, victim, killer, weapon) {
 }
 
 function releaseVehicleOf(mapName, room, socketId) {
+  let released = false;
+  const p = room.players.get(socketId);
+
   for (const v of room.vehicles.values()) {
-    if (v.riderId === socketId) {
-      v.riderId = null;
-      const p = room.players.get(socketId);
-      if (p) p.vehicleId = null;
-      io.to(mapName).emit("vehicleChanged", { ...v });
+    if (v.riderId !== socketId) continue;
+
+    // Keep the mount at the rider's last server-known position.
+    // Do not alter its health or remove it from the room.
+    if (p) {
+      v.x = p.x;
+      v.z = p.z;
+      p.vehicleId = null;
     }
+
+    v.riderId = null;
+    io.to(mapName).emit("vehicleChanged", { ...v });
+    released = true;
   }
+
+  return released;
 }
 
 function wipeStart(mapName, room) {
@@ -1286,14 +1303,22 @@ io.on("connection", (socket) => {
       r.vehicles.set(key, v);
     }
 
+    if (!me.alive) {
+      socket.emit("mountDenied", { id: rawId });
+      return;
+    }
+
     if (v.riderId && v.riderId !== socket.id) {
       socket.emit("mountDenied", { id: rawId });
       return;
     }
 
+    // A player may only occupy one mount at a time.
     releaseVehicleOf(mapName, r, socket.id);
 
     v.riderId = socket.id;
+    v.x = me.x;
+    v.z = me.z;
     me.vehicleId = key;
 
     io.to(mapName).emit("vehicleChanged", { ...v });
@@ -1311,8 +1336,8 @@ io.on("connection", (socket) => {
     if (!v || v.riderId !== socket.id) return;
 
     v.riderId = null;
-    v.x = num(d.x, v.x);
-    v.z = num(d.z, v.z);
+    v.x = num(d.x, ctx.me.x);
+    v.z = num(d.z, ctx.me.z);
 
     ctx.me.vehicleId = null;
     io.to(mapName).emit("vehicleChanged", { ...v });
