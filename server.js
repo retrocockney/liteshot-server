@@ -2,6 +2,7 @@
 
 // GUNSHOT V72 server: Postgres (Neon) storage for accounts, profiles and sessions.
 //   GUNSHOT: default namespace, separate rooms per map and game mode.
+//   1v1 and 2v2 players wait in a lobby queue and only enter the room once a full group is found.
 //   SEEK:    "/seek" namespace, 4-digit private rooms.
 // Requires the DATABASE_URL environment variable (set in Render's Environment settings).
 
@@ -14,7 +15,7 @@ const { Pool } = require("pg");
 // ---------- config ----------
 
 const PORT = Number(process.env.PORT) || 3000;
-const MAP_IDS = ["og", "mini", "scrap", "dino", "forest"];
+const MAP_IDS = ["og", "mini", "scrap", "dino", "forest", "slaughterhouse"];
 const CUSTOM_ID_RE = /^custom-[a-f0-9]{8}$/;
 const MAX_CUSTOM_MAP_OBJECTS = 3000;
 const MAX_CUSTOM_MAP_BYTES = 750000;
@@ -289,6 +290,7 @@ function takeTokens(socket, key, rate, burst, cost = 1) {
 
 const rooms = new Map();
 const customMapRooms = new Map();
+const matchQueues = new Map();   // "map::mode" -> [socket, ...] waiting for a full 1v1 or 2v2 group
 const seekRooms = new Map();
 const seekSocketRoom = new Map();
 const seekQueues = { bedroom: [], kitchen: [] };
@@ -316,6 +318,10 @@ function num(value, fallback = 0) {
 
 function cleanMode(value) {
   return value === "1v1" || value === "2v2" || value === "coop" ? value : "ffa";
+}
+
+function capacityOf(mode) {
+  return mode === "1v1" ? 2 : mode === "2v2" ? 4 : MAX_PLAYERS_PER_ROOM;
 }
 
 function roomKeyFor(mapName, mode) {
@@ -368,7 +374,7 @@ function getRoom(mapName, mode = "ffa") {
     room = {
       players: new Map(),
       mode,
-      capacity: mode === "1v1" ? 2 : mode === "2v2" ? 4 : MAX_PLAYERS_PER_ROOM,
+      capacity: capacityOf(mode),
       vehicles: new Map(),
       pickups: null,
       takenPickups: new Map(),
@@ -677,6 +683,43 @@ function wipeAssignHost(mapName, room) {
   }
 }
 
+// ---------- 1v1 and 2v2 lobby queue ----------
+
+// Tells each queued player where they are. Sent whenever the queue changes.
+function notifyQueue(key) {
+  const q = matchQueues.get(key) || [];
+  q.forEach((s, i) => {
+    s.emit("queued", { position: i + 1, waiting: q.length, need: capacityOf(s.data.mode) });
+  });
+}
+
+// Moves a full group out of the queue into the room. Players are only put in the room
+// once there are enough of them to fill it, so nobody is ever alone in a 1v1 or 2v2 room.
+function fillMatchQueue(key) {
+  const q = matchQueues.get(key);
+  if (!q) return;
+
+  // Drop anyone who has disconnected.
+  for (let i = q.length - 1; i >= 0; i--) {
+    if (!q[i].connected || !q[i].data.enterRoom) q.splice(i, 1);
+  }
+
+  const first = q[0];
+  if (first) {
+    const r = rooms.get(key);
+    const needed = capacityOf(first.data.mode) - (r ? r.players.size : 0);
+    if (needed > 0 && q.length >= needed) {
+      const group = q.splice(0, needed);
+      for (const s of group) {
+        s.emit("matchFound", { map: s.data.baseMapName, mode: s.data.mode });
+      }
+      for (const s of group) s.data.enterRoom();
+    }
+  }
+
+  notifyQueue(key);
+}
+
 // ---------- SEEK helpers ----------
 
 function seekNum(value, min, max, fallback) {
@@ -819,7 +862,8 @@ app.get("/status", (req, res) => {
     state: room.match ? "ongoing" : (room.mode === "ffa" || room.players.size >= room.capacity ? "ready" : "waiting"),
     msRemaining: room.match ? Math.max(0, room.match.endsAt - Date.now()) : 0
   }));
-  res.json({ status: "ok", activeRooms });
+  const queues = [...matchQueues.entries()].map(([key, q]) => ({ room: key, queued: q.length }));
+  res.json({ status: "ok", activeRooms, queues });
 });
 
 // ---------- GUNSHOT sockets (default namespace) ----------
@@ -829,47 +873,15 @@ io.on("connection", (socket) => {
   const mode = cleanMode(socket.handshake.query?.mode);
   const mapName = roomKeyFor(baseMapName, mode);
 
-  const existing = rooms.get(mapName);
+  // Utility sockets (login, register, resume, friends) send util=1.
+  // They use only the account events and never enter a room or queue.
+  const isUtil = socket.handshake.query?.util === "1";
 
-  const capacity =
-    mode === "1v1" ? 2 :
-    mode === "2v2" ? 4 :
-    MAX_PLAYERS_PER_ROOM;
+  // 1v1 and 2v2 players wait in a lobby queue. FFA and coop enter the room straight away.
+  const queued = mode === "1v1" || mode === "2v2";
 
-  if (existing && existing.players.size >= capacity) {
-    socket.emit("serverFull", { map: baseMapName, mode });
-    socket.disconnect(true);
-    return;
-  }
-
-  if (!existing && rooms.size >= MAX_GUNSHOT_ROOMS) {
-    socket.emit("serverFull", { map: baseMapName, mode });
-    socket.disconnect(true);
-    return;
-  }
-
-  const room = getRoom(mapName, mode);
-  if (mode === "coop" && !room.wipe) wipeStart(mapName, room);
-
-  const team =
-    mode === "1v1" || mode === "2v2"
-      ? (
-          [...room.players.values()].filter(p => p.team === 1).length <=
-          [...room.players.values()].filter(p => p.team === 2).length
-            ? 1
-            : 2
-        )
-      : 0;
-
-  socket.data.mapName = mapName;
-  socket.data.baseMapName = baseMapName;
-  socket.data.mode = mode;
-  socket.data.playerName = "Player";
-
-  socket.join(mapName);
-
-  room.players.set(socket.id, newPlayer(socket.id, baseMapName, team));
-  if (room.wipe) wipeAssignHost(mapName, room);
+  let room = null;
+  let inRoom = false;
 
   function sendCustomMap() {
     if (!isCustom(baseMapName)) return;
@@ -883,12 +895,204 @@ io.on("connection", (socket) => {
     }
   }
 
-  sendCustomMap();
+  // Announces this player to the room and sends them the current world.
+  function handleIdentity(data) {
+    const r = rooms.get(mapName);
+    const me = r && r.players.get(socket.id);
+    if (!r || !me) return;
+
+    const d = obj(data);
+
+    Object.assign(me, {
+      name: cleanName(d.name),
+      color: cleanColor(d.color),
+      visor: d.visor ?? null,
+      helmet: d.helmet ?? null,
+      armor: d.armor ?? null,
+      emblem: d.emblem ?? null
+    });
+
+    socket.data.playerName = me.name;
+
+    // A logged-in socket always uses its account's profile; guests use their browser's id.
+    const pid = socket.data.accountProfileId || validProfileId(d.profileId);
+    if (pid) {
+      me.profileId = pid;
+      const prof = getProfile(pid);
+      prof.name = me.name;
+      prof.appearance = { ...cleanAppearance(d), avatar: (prof.appearance && prof.appearance.avatar) || null };
+      prof.updatedAt = Date.now();
+      markProfileDirty(pid);
+      socket.emit("profileStats", profileStatsFor(prof));
+    }
+
+    if (!me.announced) {
+      me.announced = true;
+
+      const others = {};
+      for (const [id, p] of r.players) {
+        if (id !== socket.id) others[id] = publicPlayer(p);
+      }
+
+      socket.emit("currentPlayers", others);
+      socket.to(mapName).emit("newPlayer", publicPlayer(me));
+      socket.emit("vehicleStates", [...r.vehicles.values()]);
+
+      if (r.pickups) {
+        socket.emit("pickupState", r.pickups);
+        for (const t of r.takenPickups.values()) {
+          socket.emit("pickupTaken", { kind: t.kind, id: t.id });
+        }
+      } else {
+        socket.emit("requestPickupSpots");
+      }
+
+      if (r.match) {
+        socket.emit("matchStart", {
+          msRemaining: Math.max(0, r.match.endsAt - Date.now()),
+          mode: r.mode,
+          players: r.players.size,
+          capacity: r.capacity
+        });
+      } else if (r.mode === "ffa" || r.players.size >= r.capacity) {
+        startMatch(mapName);
+      } else {
+        io.to(mapName).emit("matchWaiting", {
+          mode: r.mode,
+          needed: r.capacity,
+          players: r.players.size
+        });
+      }
+    } else {
+      io.to(mapName).emit("playerIdentity", publicPlayer(me));
+    }
+  }
+
+  // Puts this socket into the room. Called straight away for FFA and coop,
+  // or by the queue once a full 1v1 or 2v2 group has been found.
+  function enterRoom() {
+    if (inRoom) return;
+
+    room = getRoom(mapName, mode);
+    if (mode === "coop" && !room.wipe) wipeStart(mapName, room);
+
+    const team =
+      mode === "1v1" || mode === "2v2"
+        ? (
+            [...room.players.values()].filter(p => p.team === 1).length <=
+            [...room.players.values()].filter(p => p.team === 2).length
+              ? 1
+              : 2
+          )
+        : 0;
+
+    socket.data.mapName = mapName;
+    socket.data.baseMapName = baseMapName;
+    socket.data.mode = mode;
+    socket.data.playerName = "Player";
+
+    socket.join(mapName);
+
+    room.players.set(socket.id, newPlayer(socket.id, baseMapName, team));
+    inRoom = true;
+    if (room.wipe) wipeAssignHost(mapName, room);
+
+    sendCustomMap();
+
+    if (socket.data.pendingIdentity) {
+      const pending = socket.data.pendingIdentity;
+      socket.data.pendingIdentity = null;
+      handleIdentity(pending);
+    }
+
+    // A full group with no identity yet still needs a match to start.
+    if (room.mode !== "ffa" && !room.match && room.players.size >= room.capacity) {
+      startMatch(mapName);
+    }
+  }
+
+  // Removes this socket from the room and tidies up. Safe to call more than once.
+  function leaveRoom() {
+    if (!inRoom) return;
+    inRoom = false;
+
+    const r = rooms.get(mapName);
+    if (!r) return;
+
+    const me = r.players.get(socket.id);
+    if (me) clearTimeout(me.respawnTimer);
+
+    releaseVehicleOf(mapName, r, socket.id);
+
+    r.players.delete(socket.id);
+    if (r.wipe) wipeAssignHost(mapName, r);
+
+    socket.to(mapName).emit("playerDisconnected", socket.id);
+
+    if (r.mode !== "ffa" && r.match && r.players.size < r.capacity) {
+      stopRoomTimers(r);
+      io.to(mapName).emit("matchWaiting", {
+        mode: r.mode,
+        needed: r.capacity,
+        players: r.players.size
+      });
+    }
+
+    if (r.players.size === 0) {
+      stopRoomTimers(r);
+
+      if (MAP_IDS.includes(baseMapName)) {
+        r.pickups = null;
+        r.takenPickups.clear();
+        r.vehicles.clear();
+      } else {
+        rooms.delete(mapName);
+      }
+    }
+
+    // A seat has opened up, so let the next queued players in.
+    if (queued) fillMatchQueue(mapName);
+  }
+
+  function removeFromQueue() {
+    const q = matchQueues.get(mapName);
+    if (!q) return;
+    const i = q.indexOf(socket);
+    if (i >= 0) {
+      q.splice(i, 1);
+      notifyQueue(mapName);
+    }
+  }
 
   function ctxOf() {
+    if (!inRoom) return null;
     const r = rooms.get(mapName);
     const me = r && r.players.get(socket.id);
     return r && me ? { room: r, me } : null;
+  }
+
+  if (!isUtil) {
+    socket.data.enterRoom = enterRoom;
+    socket.data.baseMapName = baseMapName;
+    socket.data.mode = mode;
+
+    if (!queued) {
+      const existing = rooms.get(mapName);
+
+      if (existing && existing.players.size >= capacityOf(mode)) {
+        socket.emit("serverFull", { map: baseMapName, mode });
+        socket.disconnect(true);
+        return;
+      }
+
+      if (!existing && rooms.size >= MAX_GUNSHOT_ROOMS) {
+        socket.emit("serverFull", { map: baseMapName, mode });
+        socket.disconnect(true);
+        return;
+      }
+
+      enterRoom();
+    }
   }
 
   // ---- accounts ----
@@ -952,8 +1156,6 @@ io.on("connection", (socket) => {
     socket.data.accountName = null;
     untrackOnline(socket);
   }));
-
-  socket.on("disconnect", () => untrackOnline(socket));
 
   function accountKeyOrError(ack) {
     if (socket.data.accountKey) return socket.data.accountKey;
@@ -1051,79 +1253,32 @@ io.on("connection", (socket) => {
     ack({ ok: true });
   }));
 
-  // ---- lobby and identity ----
+  // ---- queue, lobby and identity ----
+
+  // The client asks for a 1v1 or 2v2 match. The player waits in the queue until a full group is ready.
+  socket.on("findMatch", safe("findMatch", () => {
+    if (isUtil || !queued || inRoom) return;
+    if (!takeTokens(socket, "findMatch", 0.5, 2)) return;
+
+    let q = matchQueues.get(mapName);
+    if (!q) {
+      q = [];
+      matchQueues.set(mapName, q);
+    }
+    if (!q.includes(socket)) q.push(socket);
+    fillMatchQueue(mapName);
+  }));
 
   socket.on("setIdentity", safe("setIdentity", (data) => {
+    if (isUtil) return;
     if (!takeTokens(socket, "identity", 1, 5)) return;
-    const ctx = ctxOf();
-    if (!ctx) return;
 
-    const { room: r, me } = ctx;
-    const d = obj(data);
-
-    Object.assign(me, {
-      name: cleanName(d.name),
-      color: cleanColor(d.color),
-      visor: d.visor ?? null,
-      helmet: d.helmet ?? null,
-      armor: d.armor ?? null,
-      emblem: d.emblem ?? null
-    });
-
-    socket.data.playerName = me.name;
-
-    // A logged-in socket always uses its account's profile; guests use their browser's id.
-    const pid = socket.data.accountProfileId || validProfileId(d.profileId);
-    if (pid) {
-      me.profileId = pid;
-      const prof = getProfile(pid);
-      prof.name = me.name;
-      prof.appearance = { ...cleanAppearance(d), avatar: (prof.appearance && prof.appearance.avatar) || null };
-      prof.updatedAt = Date.now();
-      markProfileDirty(pid);
-      socket.emit("profileStats", profileStatsFor(prof));
+    // Still waiting in the queue: keep the identity and apply it when the player enters the room.
+    if (!inRoom) {
+      socket.data.pendingIdentity = obj(data);
+      return;
     }
-
-    if (!me.announced) {
-      me.announced = true;
-
-      const others = {};
-      for (const [id, p] of r.players) {
-        if (id !== socket.id) others[id] = publicPlayer(p);
-      }
-
-      socket.emit("currentPlayers", others);
-      socket.to(mapName).emit("newPlayer", publicPlayer(me));
-      socket.emit("vehicleStates", [...r.vehicles.values()]);
-
-      if (r.pickups) {
-        socket.emit("pickupState", r.pickups);
-        for (const t of r.takenPickups.values()) {
-          socket.emit("pickupTaken", { kind: t.kind, id: t.id });
-        }
-      } else {
-        socket.emit("requestPickupSpots");
-      }
-
-      if (r.match) {
-        socket.emit("matchStart", {
-          msRemaining: Math.max(0, r.match.endsAt - Date.now()),
-          mode: r.mode,
-          players: r.players.size,
-          capacity: r.capacity
-        });
-      } else if (r.mode === "ffa" || r.players.size >= r.capacity) {
-        startMatch(mapName);
-      } else {
-        io.to(mapName).emit("matchWaiting", {
-          mode: r.mode,
-          needed: r.capacity,
-          players: r.players.size
-        });
-      }
-    } else {
-      io.to(mapName).emit("playerIdentity", publicPlayer(me));
-    }
+    handleIdentity(data);
   }));
 
   socket.on("playerMovement", safe("playerMovement", (data) => {
@@ -1389,55 +1544,28 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", () => {
     try {
-      const r = rooms.get(mapName);
+      if (!isUtil) {
+        removeFromQueue();
+        leaveRoom();
 
-      if (r) {
-        const me = r.players.get(socket.id);
-        if (me) clearTimeout(me.respawnTimer);
+        if (isCustom(baseMapName)) {
+          const published = customMapRooms.get(baseMapName);
 
-        releaseVehicleOf(mapName, r, socket.id);
-
-        r.players.delete(socket.id);
-        if (r.wipe) wipeAssignHost(mapName, r);
-
-        socket.to(mapName).emit("playerDisconnected", socket.id);
-
-        if (r.mode !== "ffa" && r.match && r.players.size < r.capacity) {
-          stopRoomTimers(r);
-          io.to(mapName).emit("matchWaiting", {
-            mode: r.mode,
-            needed: r.capacity,
-            players: r.players.size
-          });
-        }
-
-        if (r.players.size === 0) {
-          stopRoomTimers(r);
-
-          if (MAP_IDS.includes(mapName)) {
-            r.pickups = null;
-            r.takenPickups.clear();
-            r.vehicles.clear();
-          } else {
-            rooms.delete(mapName);
+          if (published && published.hostSocketId === socket.id) {
+            customMapRooms.delete(baseMapName);
+            socket.to(mapName).emit("customMapMissing", { roomId: baseMapName });
           }
         }
+
+        console.log("Player disconnected:", socket.id, "from", baseMapName, mode);
       }
-
-      if (isCustom(baseMapName)) {
-        const published = customMapRooms.get(baseMapName);
-
-        if (published && published.hostSocketId === socket.id) {
-          customMapRooms.delete(baseMapName);
-          socket.to(mapName).emit("customMapMissing", { roomId: baseMapName });
-        }
-      }
-
-      console.log("Player disconnected:", socket.id, "from", baseMapName, mode);
     } catch (err) {
       console.error("Disconnect cleanup failed:", err);
     }
   });
+
+  // The socket.disconnect() listener for account presence stays separate, so it runs even for util sockets.
+  socket.on("disconnect", () => untrackOnline(socket));
 });
 
 // ---------- SEEK sockets ("/seek" namespace) ----------
